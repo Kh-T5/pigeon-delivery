@@ -67,6 +67,6 @@ The contract lives in `docs/api-contract.md`. **Update it in the same change as 
 - The app expects routes this backend does not have yet. See "Contract mismatches" in `app/CLAUDE.md`.
 - The coordinator sends mail to the verifier at `ad_probability >= 0.5`, while the policy threshold is 0.9. This is intentional pre-filtering, but it is not documented in code.
 - Gmail fetch makes N+1 calls per mail. `has_sent_to` caches only positive results.
-- `Store.mark_undecided` ignores `run_id`. `Store.add_approval` duplicates `ensure_approval` and is not locked.
+- `Store.mark_undecided` ignores `run_id`. `Store.add_approval` is a redundant thin wrapper around `ensure_approval`.
 - `"testserver"` sits in the production allowed-hosts list (only the tests need it).
 - `cli run --fixture` still requires provisioned IDs.
