@@ -32,7 +32,7 @@ skills/  ── uploaded as agent skills by `pigeon provision`
 
 - The code is complete and hardened by a final-review pass (fixes F1–F17). The first live run against a real mailbox has **not** happened yet.
 - Backend: 169 tests pass, ruff is clean. The app builds with full Xcode only.
-- Known gaps: the app calls `POST /mails/{id}/send` and `POST /chat`, which the backend does not implement. The app's default autonomy policy can auto-trash on launch against a live server. `skills/priority-rules` still holds placeholder addresses.
+- Known gaps: the app and the backend disagree on some routes (see `app/CLAUDE.md`). The app's default autonomy policy can auto-trash on launch against a live server. `skills/priority-rules` still holds placeholder addresses.
 - Most Python files were written before the coding rules. They are brought into compliance progressively (see below).
 
 ## Working rules
