@@ -17,6 +17,7 @@ pigeon.db
 
 # Local tooling
 .superpowers/
+.claude/settings.local.json
 
 # macOS app
 app/Pigeon.xcodeproj/
