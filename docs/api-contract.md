@@ -138,14 +138,17 @@ Request (the body and `dry_run` are required; an empty body is `422`, never a li
 {"dry_run": true}
 ```
 
-Dry run decides and records but takes no Gmail actions. Response:
+A dry run never changes the server state. It takes no Gmail actions, and its mails, decisions, approvals, actions and run record go to a separate per-run database file, a snapshot of the store taken when the run starts. The real store is left as it was, so the dry run's decisions are not applied by a later live run. The snapshot path is returned in `dry_run_store`; the newest `PIGEON_DRY_RUN_KEEP` snapshots are kept. Response:
 
 ```json
 {
   "run_id": "9f1c...e2", "processed": 38, "flagged": 5, "auto_unsubscribed": 2,
-  "approvals_added": 4, "undecided": 0, "digest": "# Today\n..."
+  "approvals_added": 4, "undecided": 0, "digest": "# Today\n...",
+  "dry_run_store": "dry_runs/20261210T093000Z-1a2b3c4d.db"
 }
 ```
+
+`dry_run_store` is a string: the path of the dry-run database file for a dry run, and `""` for a live run.
 
 Only one run executes at a time, including a `pigeon run` started from the CLI or cron in another process (a run still marked running that started under 2 hours ago). Errors: `409` a run is already in progress (`"run already in progress"`), `422` missing body or `dry_run`, `503` Gmail or swarm not set up, `500` unexpected failure.
 

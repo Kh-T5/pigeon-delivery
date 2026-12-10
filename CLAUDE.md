@@ -39,7 +39,7 @@ skills/  ── uploaded as agent skills by `pigeon provision`
 
 - **Python**: `.claude/rules/python.md` is mandatory for new and changed code (no `#` comments, full Google-style docstrings, full typing, no abbreviations). It loads automatically for `*.py`.
 - **Safety invariants** (see `pigeon/CLAUDE.md`): mail content is untrusted, deletes need approval, the backend never sends replies, the API stays on localhost. Ask the user before you weaken any of them.
-- **Secrets**: never read, print or commit `.env`, `token.json`, `credentials.json`, `.pigeon_ids.json` or `pigeon.db`.
+- **Secrets**: never read, print or commit `.env`, `token.json`, `credentials.json`, `.pigeon_ids.json`, `pigeon.db` or `dry_runs/`.
 - **No billed or live actions without asking**: `pigeon run` without `--dry-run`, `pigeon provision`, and anything touching the real Gmail account or the Anthropic API cost money or change the user's mailbox.
 - **Verify before committing**: `uv run pytest -q && uv run ruff check .` for Python changes; `cd app/PigeonKit && swift test` for Swift changes.
 
