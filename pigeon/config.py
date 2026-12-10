@@ -23,6 +23,22 @@ _ENV_PREFIX = "PIGEON_"
 
 @dataclass(frozen=True)
 class Settings:
+    """Runtime configuration, read from PIGEON_<FIELD> environment variables.
+
+    Attributes:
+        db_path: SQLite database holding mails, decisions, runs and approvals.
+        ids_path: JSON file with the Managed Agents IDs written by `pigeon provision`.
+        token_path: Gmail OAuth token file (written with mode 0600).
+        credentials_path: Google OAuth client secrets file.
+        lookback_hours: Inbox window, in hours, for runs after the first live run.
+        backfill_max: Maximum mails fetched on a backfill and in the undecided retry list.
+        batch_size: Mails per Managed Agents session.
+        body_limit: Maximum characters of a mail body kept for the agents.
+        ad_threshold: Triage and verifier ad confidence required by the unsubscribe gate.
+        session_budget_cents: Cost cap for one Managed Agents session, in cents.
+        user_email: Mailbox address; resolved from Gmail when empty.
+    """
+
     db_path: Path = Path("pigeon.db")
     ids_path: Path = Path(".pigeon_ids.json")
     token_path: Path = Path("token.json")
