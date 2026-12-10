@@ -124,6 +124,42 @@ class Store:
             self.db.execute("ALTER TABLE decisions ADD COLUMN applied INTEGER NOT NULL DEFAULT 0")
         self.db.commit()
 
+    def snapshot_to(self, path: Path) -> "Store":
+        """Copy the whole database into a new SQLite file and open it.
+
+        The copy is made with `sqlite3.Connection.backup` while holding the lock, so it is
+        consistent even when other threads write. Writes to the returned store never reach
+        this one, and the file at `path` is created by the copy.
+
+        Args:
+            path: Location of the new database file. Its parent directory is created.
+
+        Returns:
+            A new `Store` opened on the copy at `path`.
+
+        Raises:
+            FileExistsError: If `path` already exists.
+        """
+        if path.exists():
+            raise FileExistsError(f"snapshot path already exists: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            target = sqlite3.connect(str(path))
+            try:
+                self.db.backup(target)
+            finally:
+                target.close()
+        return Store(path)
+
+    def close(self) -> None:
+        """Close the database connection. The store must not be used afterwards.
+
+        Returns:
+            None.
+        """
+        with self._lock:
+            self.db.close()
+
     # mails
     @_locked
     def upsert_mail(self, m: MailItem) -> None:

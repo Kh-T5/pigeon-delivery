@@ -35,7 +35,9 @@ Dependencies point one way: schema/config ← store/policy ← gmail/agents/swar
 1. **Fetch** (`fetch_for_run`): until one live run has finished `ok`, backfill 30 days (at most 200 mails). After that, look back `lookback_hours`, widened to cover the gap since the last ok live run (at most 30 days and 500 mails).
 2. **Plan** (`run_pipeline`): refuses with `RunInProgress` if a run is already running. Upserts the mails. The work list is new undecided mails plus older undecided ones. Inserts a `runs` row.
 3. **Decide**: batches of `batch_size` (40) go to `SwarmRunner.run_batch`. The coordinator (Opus) delegates in two waves: triage (Haiku) and priority (Sonnet) in parallel, then the blind verifier (Sonnet) on ad candidates. Invalid or missing decisions are returned as undecided and retried on the next run. A format error gets one correction retry.
-4. **Apply** (`_apply`, live runs only): labels, the star for important mail, the unsubscribe gate. Gate failures and delete candidates become **approvals**. Decisions from earlier dry runs are applied on the first live run.
+4. **Apply** (`_apply`, live runs only): labels, the star for important mail, the unsubscribe gate. Gate failures and delete candidates become **approvals**. Unapplied decisions in the real store (only left by a live run that crashed mid-apply) are applied by the next live run.
+
+Dry runs (`run_pipeline(dry_run=True)`) never write to the real store. Steps 2 to 5 run on a per-run snapshot: `Store.snapshot_to` copies `pigeon.db` into `dry_run_dir/<UTC timestamp>-<8 hex>.db` (default `dry_runs/`), so the dry run starts from the live state and still skips decided mails and unsubscribed senders. That file is kept as the log of what the dry run would have done, and its path is returned as `RunSummary.dry_run_store`. Only the newest `dry_run_keep` files (default 20, at least 1) are kept; older `*.db` files in `dry_run_dir` are deleted after each dry run. Each dry run re-processes the mails that the real store has not decided yet.
 5. **Close**: run status is `ok`, `partial` or `failed`, with a markdown digest.
 6. **Approvals** (`resolve_approval`): claims a pending approval atomically, then trashes the mail or unsubscribes.
 
@@ -56,7 +58,7 @@ Dependencies point one way: schema/config ← store/policy ← gmail/agents/swar
 
 ## Configuration
 
-`.env` (see `.env.example`): `ANTHROPIC_API_KEY` (read by the SDK) and `PIGEON_DB_PATH`, `PIGEON_IDS_PATH`, `PIGEON_TOKEN_PATH`, `PIGEON_CREDENTIALS_PATH`, `PIGEON_LOOKBACK_HOURS`, `PIGEON_BACKFILL_MAX`, `PIGEON_BATCH_SIZE`, `PIGEON_BODY_LIMIT`, `PIGEON_AD_THRESHOLD`, `PIGEON_SESSION_BUDGET_CENTS`, `PIGEON_USER_EMAIL`. Every state file (`pigeon.db`, `.pigeon_ids.json`, `token.json`, `credentials.json`) is resolved relative to the working directory and gitignored.
+`.env` (see `.env.example`): `ANTHROPIC_API_KEY` (read by the SDK) and `PIGEON_DB_PATH`, `PIGEON_IDS_PATH`, `PIGEON_TOKEN_PATH`, `PIGEON_CREDENTIALS_PATH`, `PIGEON_LOOKBACK_HOURS`, `PIGEON_BACKFILL_MAX`, `PIGEON_BATCH_SIZE`, `PIGEON_BODY_LIMIT`, `PIGEON_AD_THRESHOLD`, `PIGEON_SESSION_BUDGET_CENTS`, `PIGEON_USER_EMAIL`, `PIGEON_DRY_RUN_DIR`, `PIGEON_DRY_RUN_KEEP`. Every state file (`pigeon.db`, `.pigeon_ids.json`, `token.json`, `credentials.json`) is resolved relative to the working directory and gitignored.
 
 ## HTTP API
 

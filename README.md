@@ -124,8 +124,10 @@ Variables and their defaults:
 | `PIGEON_AD_THRESHOLD` | `0.9` | Ad probability required by the unsubscribe gate |
 | `PIGEON_SESSION_BUDGET_CENTS` | `300` | Spending cap per swarm session ($3) |
 | `PIGEON_USER_EMAIL` | empty | Your address; read from Gmail when empty |
+| `PIGEON_DRY_RUN_DIR` | `dry_runs` | Directory of per-run dry-run database snapshots |
+| `PIGEON_DRY_RUN_KEEP` | `20` | Newest dry-run snapshots kept; older ones are deleted |
 
-Never commit `.env`, `token.json`, `credentials.json`, `.pigeon_ids.json`, or `pigeon.db`. They are already in `.gitignore`.
+Never commit `.env`, `token.json`, `credentials.json`, `.pigeon_ids.json`, `pigeon.db`, or `dry_runs/`. They are already in `.gitignore`.
 
 ### Tests
 
@@ -138,7 +140,7 @@ uv run pytest
 ```sh
 pigeon auth                          # Gmail OAuth sign-in
 pigeon provision                     # create agents, environment, and skills; IDs go to .pigeon_ids.json
-pigeon run --dry-run                 # review decisions without touching Gmail
+pigeon run --dry-run                 # review decisions without touching Gmail or the real store; prints the dry-run store path
 pigeon run                           # full run
 pigeon run --fixture tests/fixtures/inbox.json   # run on a saved inbox fixture
 pigeon approve --list                # show the approval queue

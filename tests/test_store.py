@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -180,3 +181,57 @@ def test_store_concurrent_add_approval_dedupes(store):
         ids = list(pool.map(lambda _: store.add_approval("m1", "delete", ["r"]), range(64)))
     assert len(set(ids)) == 1
     assert len(store.list_approvals()) == 1
+
+
+def test_snapshot_copies_data_and_isolates_writes(tmp_path: Path) -> None:
+    """A snapshot holds the source data, and its writes never reach the source.
+
+    Args:
+        tmp_path: Pytest temporary directory for the source and snapshot files.
+
+    Returns:
+        None.
+    """
+    source_path = tmp_path / "source.db"
+    source = Store(source_path)
+    source.upsert_mail(make_mail("m1"))
+    source.save_decision(source.start_run(dry_run=False), make_decision("m1"))
+    source_bytes_before = source_path.read_bytes()
+
+    snapshot_path = tmp_path / "nested" / "snap.db"
+    snapshot = source.snapshot_to(snapshot_path)
+    try:
+        assert snapshot_path.exists()
+        assert snapshot.get_mail("m1") is not None
+        assert snapshot.is_decided("m1")
+        snapshot.upsert_mail(make_mail("m2"))
+        snapshot.start_run(dry_run=True)
+    finally:
+        snapshot.close()
+
+    assert source.get_mail("m2") is None
+    assert source.latest_run().dry_run is False
+    assert source_path.read_bytes() == source_bytes_before
+    source.close()
+
+
+def test_snapshot_of_memory_store_and_existing_path_refused(tmp_path: Path) -> None:
+    """An in-memory source snapshots to a file, and an existing path is refused.
+
+    Args:
+        tmp_path: Pytest temporary directory for the snapshot file.
+
+    Returns:
+        None.
+    """
+    memory = Store(Path(":memory:"))
+    memory.upsert_mail(make_mail("m1"))
+    target = tmp_path / "copy.db"
+    snapshot = memory.snapshot_to(target)
+    try:
+        assert snapshot.get_mail("m1") is not None
+        with pytest.raises(FileExistsError):
+            memory.snapshot_to(target)
+    finally:
+        snapshot.close()
+        memory.close()
