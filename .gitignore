@@ -14,6 +14,7 @@ token.json
 credentials.json
 .pigeon_ids.json
 pigeon.db
+dry_runs/
 
 # Local tooling
 .superpowers/
