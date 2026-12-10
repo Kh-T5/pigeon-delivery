@@ -244,9 +244,9 @@ def _execute_run(
     Each batch goes to the swarm. A batch that raises marks all its mails undecided and
     makes the run `partial`. Decisions are saved, then applied with `_apply`. On a live run
     every applied decision is marked applied. A live run also applies decisions still
-    unapplied in the store, including those saved by earlier dry runs. A dry run never
-    applies anything and never calls Gmail. The run is closed with status `ok`
-    when every batch ran and nothing is undecided, otherwise `partial`.
+    unapplied in the store, which only a live run that crashed mid-apply leaves behind.
+    A dry run never applies anything and never calls Gmail. The run is closed with status
+    `ok` when every batch ran and nothing is undecided, otherwise `partial`.
 
     Args:
         run_id: Identifier of the `runs` row opened by `run_pipeline`.
