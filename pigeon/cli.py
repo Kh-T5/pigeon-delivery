@@ -68,6 +68,8 @@ def _print_summary(summary: RunSummary) -> None:
         f"auto_unsubscribed={summary.auto_unsubscribed} "
         f"approvals_added={summary.approvals_added} undecided={summary.undecided}"
     )
+    if summary.dry_run_store:
+        print(f"dry-run store: {summary.dry_run_store}")
     if summary.digest:
         print(f"\n{summary.digest}")
 
