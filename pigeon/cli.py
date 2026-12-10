@@ -54,14 +54,22 @@ def _swarm(settings: Settings):
     return SwarmRunner(anthropic.Anthropic(), ids, settings.session_budget_cents)
 
 
-def _print_summary(s: RunSummary) -> None:
+def _print_summary(summary: RunSummary) -> None:
+    """Print the counts of a run, its digest and, for dry runs, the dry-run store path.
+
+    Args:
+        summary: The summary returned by `run_pipeline`.
+
+    Returns:
+        None.
+    """
     print(
-        f"run {s.run_id}: processed={s.processed} flagged={s.flagged} "
-        f"auto_unsubscribed={s.auto_unsubscribed} approvals_added={s.approvals_added} "
-        f"undecided={s.undecided}"
+        f"run {summary.run_id}: processed={summary.processed} flagged={summary.flagged} "
+        f"auto_unsubscribed={summary.auto_unsubscribed} "
+        f"approvals_added={summary.approvals_added} undecided={summary.undecided}"
     )
-    if s.digest:
-        print(f"\n{s.digest}")
+    if summary.digest:
+        print(f"\n{summary.digest}")
 
 
 def _cmd_run(args, settings: Settings) -> None:
