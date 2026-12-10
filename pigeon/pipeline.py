@@ -31,6 +31,18 @@ class RunInProgress(RuntimeError):
 
 @dataclass
 class RunSummary:
+    """Counts and digest produced by one pipeline run.
+
+    Attributes:
+        run_id: Identifier of the `runs` row written for this run.
+        processed: Decisions produced by the swarm during this run.
+        flagged: Decisions flagged for today.
+        auto_unsubscribed: Unsubscribes performed automatically (live runs only).
+        approvals_added: Approvals newly created by this run.
+        undecided: Mails the swarm could not decide, left for the next run.
+        digest: Markdown digest of the run, or the no-new-mail notice.
+    """
+
     run_id: str
     processed: int = 0
     flagged: int = 0
@@ -66,19 +78,41 @@ def run_pipeline(
     actions: GmailActions | None,
     dry_run: bool,
 ) -> RunSummary:
+    """Plan and execute one run over the given mails.
+
+    Upserts the mails, then works on the mails that have no decision yet. Mails left
+    undecided by earlier runs are retried too, after the new ones. A run that raises is
+    recorded as `failed` before the exception propagates.
+
+    Args:
+        settings: Runtime settings (batch size, thresholds, backfill cap).
+        mails: Mails fetched for this run.
+        swarm: Batch runner that produces decisions.
+        store: Persistence layer for mails, decisions, runs and approvals.
+        actions: Gmail actions, or None when nothing may touch Gmail.
+        dry_run: When true, decisions are recorded but no Gmail action is taken.
+
+    Returns:
+        The `RunSummary` of the completed run.
+
+    Raises:
+        RunInProgress: If another run is still running.
+        Exception: Any error raised while executing the run, after it is recorded.
+    """
     if store.has_running_run():
         raise RunInProgress()
-    for m in mails:
-        store.upsert_mail(m)
-    todo = [m for m in mails if not store.is_decided(m.id)]
-    # Mails left undecided by earlier runs are retried too.
-    seen = {m.id for m in todo}
-    todo += [m for m in store.list_undecided_mails(settings.backfill_max) if m.id not in seen]
+    for mail in mails:
+        store.upsert_mail(mail)
+    todo = [mail for mail in mails if not store.is_decided(mail.id)]
+    seen = {mail.id for mail in todo}
+    todo += [
+        mail for mail in store.list_undecided_mails(settings.backfill_max) if mail.id not in seen
+    ]
     run_id = store.start_run(dry_run)
     try:
         return _execute_run(run_id, todo, settings, swarm, store, actions, dry_run)
-    except BaseException as e:
-        store.finish_run(run_id, "failed", f"Run failed: {type(e).__name__}: {e}"[:500])
+    except BaseException as error:
+        store.finish_run(run_id, "failed", f"Run failed: {type(error).__name__}: {error}"[:500])
         raise
 
 
@@ -91,6 +125,27 @@ def _execute_run(
     actions: GmailActions | None,
     dry_run: bool,
 ) -> RunSummary:
+    """Decide the work list batch by batch, apply the decisions and close the run.
+
+    Each batch goes to the swarm. A batch that raises marks all its mails undecided and
+    makes the run `partial`. Decisions are saved, then applied with `_apply`. On a live run
+    every applied decision is marked applied. A live run also applies decisions still
+    unapplied in the store, including those saved by earlier dry runs. A dry run never
+    applies anything and never calls Gmail. The run is closed with status `ok`
+    when every batch ran and nothing is undecided, otherwise `partial`.
+
+    Args:
+        run_id: Identifier of the `runs` row opened by `run_pipeline`.
+        todo: Mails to decide, in the order they should be sent to the swarm.
+        settings: Runtime settings (batch size, ad threshold).
+        swarm: Batch runner that produces decisions.
+        store: Persistence layer.
+        actions: Gmail actions, or None when nothing may touch Gmail.
+        dry_run: When true, `_apply` only logs the planned actions.
+
+    Returns:
+        The `RunSummary` of the run, with the digest already stored on the run.
+    """
     summary = RunSummary(run_id=run_id)
     live = actions is not None and not dry_run
     if live:
@@ -106,28 +161,34 @@ def _execute_run(
         except Exception:
             log.exception("swarm batch failed")
             all_ran = False
-            for m in batch:
-                store.mark_undecided(run_id, m.id)
+            for mail in batch:
+                store.mark_undecided(run_id, mail.id)
             summary.undecided += len(batch)
             continue
-        by_id = {m.id: m for m in batch}
+        by_id = {mail.id: mail for mail in batch}
         for mail_id in parsed.undecided:
             store.mark_undecided(run_id, mail_id)
         summary.undecided += len(parsed.undecided)
         if parsed.digest:
             digests.append(parsed.digest)
-        for d in parsed.decisions:
-            store.save_decision(run_id, d)
+        for decision in parsed.decisions:
+            store.save_decision(run_id, decision)
             summary.processed += 1
             _apply(
-                by_id[d.mail_id], d, settings, store, actions if live else None, summary, dry_run
+                by_id[decision.mail_id],
+                decision,
+                settings,
+                store,
+                actions if live else None,
+                summary,
+                dry_run,
             )
             if live:
-                store.mark_applied(d.mail_id)
+                store.mark_applied(decision.mail_id)
 
-    if live:  # decisions kept from earlier dry runs are applied without calling the swarm
-        for mail, d in store.list_unapplied_decisions():
-            _apply(mail, d, settings, store, actions, summary, dry_run=False)
+    if live:
+        for mail, decision in store.list_unapplied_decisions():
+            _apply(mail, decision, settings, store, actions, summary, dry_run=False)
             store.mark_applied(mail.id)
 
     summary.digest = "\n\n".join(digests) if todo else NO_NEW_MAIL
@@ -138,31 +199,59 @@ def _execute_run(
 
 def _apply(
     mail: MailItem,
-    d: Decision,
+    decision: Decision,
     settings: Settings,
     store: Store,
     actions: GmailActions | None,
     summary: RunSummary,
     dry_run: bool,
 ) -> None:
-    """Apply one decision. `actions` is None when nothing may touch Gmail."""
+    """Apply one decision: label, star, unsubscribe gate and delete approvals.
+
+    With `actions` set, Gmail is changed. With `actions` None, nothing touches Gmail. In a
+    dry run each would-be Gmail change is logged as a `skipped` action named
+    `dry-run: <action>`, and unsubscribes are logged the same way. The unsubscribe gate
+    (`evaluate_unsubscribe`) decides between an automatic unsubscribe, an approval, or
+    nothing. Delete candidates always become a `delete` approval. Senders already in
+    `unsubscribed_senders` are logged as skipped and are not unsubscribed again.
+
+    Args:
+        mail: The mail the decision is about.
+        decision: The decision produced by the swarm.
+        settings: Runtime settings (ad threshold for the unsubscribe gate).
+        store: Persistence layer for approvals and the action log.
+        actions: Gmail actions, or None when nothing may touch Gmail.
+        summary: Run summary whose counters are updated in place.
+        dry_run: When true, planned actions are logged instead of performed.
+
+    Returns:
+        None.
+    """
 
     def plan(action: str) -> None:
+        """Log one planned Gmail action when this is a dry run.
+
+        Args:
+            action: Name of the action that would have run.
+
+        Returns:
+            None.
+        """
         if dry_run:
             store.log_action(mail.id, action, "skipped", f"dry-run: {action}")
 
-    if d.flag_today:
+    if decision.flag_today:
         summary.flagged += 1
     if actions:
-        actions.label_category(mail.id, d.category)
-        if d.flag_today:
+        actions.label_category(mail.id, decision.category)
+        if decision.flag_today:
             actions.flag_important(mail.id)
     else:
         plan("label_category")
-        if d.flag_today:
+        if decision.flag_today:
             plan("flag_important")
 
-    action, reasons = evaluate_unsubscribe(mail, d, settings.ad_threshold)
+    action, reasons = evaluate_unsubscribe(mail, decision, settings.ad_threshold)
     if action == UnsubAction.AUTO:
         if store.was_unsubscribed(mail.from_addr):
             store.log_action(mail.id, "unsubscribe", "skipped", "sender already unsubscribed")
@@ -174,8 +263,8 @@ def _apply(
     elif action == UnsubAction.APPROVAL:
         summary.approvals_added += store.ensure_approval(mail.id, "unsubscribe", reasons)[1]
 
-    if d.delete_candidate:
-        reason = d.delete_reason or "flagged as delete candidate"
+    if decision.delete_candidate:
+        reason = decision.delete_reason or "flagged as delete candidate"
         summary.approvals_added += store.ensure_approval(mail.id, "delete", [reason])[1]
 
 
