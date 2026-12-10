@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import math
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from pigeon.config import Settings
 from pigeon.gmail.actions import GmailActions
@@ -41,6 +43,7 @@ class RunSummary:
         approvals_added: Approvals newly created by this run.
         undecided: Mails the swarm could not decide, left for the next run.
         digest: Markdown digest of the run, or the no-new-mail notice.
+        dry_run_store: Path of the per-run dry-run database, empty for live runs.
     """
 
     run_id: str
@@ -50,6 +53,7 @@ class RunSummary:
     approvals_added: int = 0
     undecided: int = 0
     digest: str = ""
+    dry_run_store: str = ""
 
 
 def fetch_for_run(
@@ -84,6 +88,12 @@ def run_pipeline(
     undecided by earlier runs are retried too, after the new ones. A run that raises is
     recorded as `failed` before the exception propagates.
 
+    A live run writes to the real store. A dry run never writes to it: it works on a
+    per-run snapshot copy in `settings.dry_run_dir`, which starts with the current state,
+    so mails and senders already handled are still skipped. The snapshot is kept as the
+    log of what the dry run would have done. Older snapshots are pruned to
+    `settings.dry_run_keep`. The path is returned in `RunSummary.dry_run_store`.
+
     Args:
         settings: Runtime settings (batch size, thresholds, backfill cap).
         mails: Mails fetched for this run.
@@ -101,6 +111,110 @@ def run_pipeline(
     """
     if store.has_running_run():
         raise RunInProgress()
+    if not dry_run:
+        return _plan_and_execute(mails, settings, swarm, store, actions, dry_run=False)
+    path = dry_run_path(settings)
+    dry_store = create_dry_run_store(store, path)
+    try:
+        summary = _plan_and_execute(mails, settings, swarm, dry_store, actions, dry_run=True)
+    finally:
+        dry_store.close()
+        prune_dry_runs(settings)
+    summary.dry_run_store = str(path)
+    return summary
+
+
+def dry_run_stamp() -> str:
+    """Return the current UTC time as a sortable `%Y%m%dT%H%M%SZ` string.
+
+    Returns:
+        The timestamp used as the prefix of dry-run store file names.
+    """
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def dry_run_path(settings: Settings) -> Path:
+    """Build the path of a new dry-run database file.
+
+    The name is the UTC timestamp, then a dash, then eight hex characters of a UUID. Names
+    therefore sort by time, and two dry runs in the same second still get different files.
+
+    Args:
+        settings: Runtime settings providing `dry_run_dir`.
+
+    Returns:
+        A path inside `dry_run_dir` that does not exist yet.
+    """
+    return settings.dry_run_dir / f"{dry_run_stamp()}-{uuid.uuid4().hex[:8]}.db"
+
+
+def create_dry_run_store(store: Store, path: Path) -> Store:
+    """Copy the live store into a new file for one dry run to write into.
+
+    Args:
+        store: The real store whose current state is copied.
+        path: Location of the new file. Its parent directory is created.
+
+    Returns:
+        A `Store` opened on the copy at `path`.
+
+    Raises:
+        FileExistsError: If `path` already exists.
+    """
+    return store.snapshot_to(path)
+
+
+def prune_dry_runs(settings: Settings) -> list[Path]:
+    """Delete the oldest dry-run stores so that at most `dry_run_keep` remain.
+
+    Only files matching `*.db` in `dry_run_dir` are considered. They are sorted by name,
+    which starts with the UTC timestamp, so the newest files are kept. At least one file
+    is always kept, so the store of the latest dry run is never deleted, even when
+    `dry_run_keep` is 0 or negative.
+
+    Args:
+        settings: Runtime settings providing `dry_run_dir` and `dry_run_keep`.
+
+    Returns:
+        The paths that were deleted, oldest first. Empty when nothing was deleted.
+    """
+    if not settings.dry_run_dir.is_dir():
+        return []
+    files = sorted(settings.dry_run_dir.glob("*.db"), key=lambda found: found.name)
+    keep = max(settings.dry_run_keep, 1)
+    stale = files[: max(len(files) - keep, 0)]
+    for path in stale:
+        path.unlink()
+    return stale
+
+
+def _plan_and_execute(
+    mails: list[MailItem],
+    settings: Settings,
+    swarm: BatchRunner,
+    store: Store,
+    actions: GmailActions | None,
+    dry_run: bool,
+) -> RunSummary:
+    """Upsert the mails, build the work list and run it against one store.
+
+    The work list is the mails without a decision, followed by older undecided mails from
+    the store. A run that raises is recorded as `failed` before the exception propagates.
+
+    Args:
+        mails: Mails fetched for this run.
+        settings: Runtime settings (batch size, thresholds, backfill cap).
+        swarm: Batch runner that produces decisions.
+        store: The store to write to: the real store, or a dry-run snapshot.
+        actions: Gmail actions, or None when nothing may touch Gmail.
+        dry_run: When true, no Gmail action is taken.
+
+    Returns:
+        The `RunSummary` of the completed run.
+
+    Raises:
+        Exception: Any error raised while executing the run, after it is recorded.
+    """
     for mail in mails:
         store.upsert_mail(mail)
     todo = [mail for mail in mails if not store.is_decided(mail.id)]

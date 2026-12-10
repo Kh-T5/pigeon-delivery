@@ -93,6 +93,20 @@ class FakeActions:
         return self.trash_ok
 
 
+@pytest.fixture(autouse=True)
+def run_from_tmp_dir(tmp_path, monkeypatch):
+    """Run each test from its temporary directory, so a default `dry_runs/` never lands in the repo.
+
+    Args:
+        tmp_path: Pytest temporary directory for the test.
+        monkeypatch: Pytest fixture used to change the working directory.
+
+    Returns:
+        None.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def store(tmp_path):
     return Store(tmp_path / "p.db")
@@ -102,10 +116,19 @@ def kinds(store):
     return sorted((a.mail_id, a.kind) for a in store.list_approvals())
 
 
-def test_dry_run_takes_no_actions_but_records_approvals(store):
+def test_dry_run_leaves_real_store_untouched(store: Store, tmp_path: Path) -> None:
+    """A dry run writes everything to its own snapshot and nothing to the real store.
+
+    Args:
+        store: The real store, empty before the run.
+        tmp_path: Pytest temporary directory holding the dry-run directory.
+
+    Returns:
+        None.
+    """
     actions = FakeActions(store)
     s = run_pipeline(
-        settings=Settings(),
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         mails=load_mails(),
         swarm=FakeSwarm(),
         store=store,
@@ -115,14 +138,44 @@ def test_dry_run_takes_no_actions_but_records_approvals(store):
     assert actions.calls == []
     assert s.processed == 12 and s.flagged == 2 and s.auto_unsubscribed == 0
     assert s.digest == "digest1"
-    assert kinds(store) == [
+    assert not store.has_any_mail()
+    assert store.latest_run() is None
+    assert store.list_approvals() == []
+    assert store.list_actions() == []
+    assert not store.is_decided("m01")
+    dry_path = Path(s.dry_run_store)
+    assert dry_path.is_file() and dry_path.parent == tmp_path / "dry_runs"
+    dry = Store(dry_path)
+    assert kinds(dry) == [
         ("m06", "delete"),
         ("m11", "unsubscribe"),
         ("m12", "unsubscribe"),
     ]
-    planned = [a for a in store.list_actions() if a.detail == "dry-run: unsubscribe"]
+    planned = [a for a in dry.list_actions() if a.detail == "dry-run: unsubscribe"]
     assert {a.mail_id for a in planned} == {"m09", "m10"}
-    assert store.latest_run().status == "ok"
+    assert dry.latest_run().status == "ok"
+
+
+def test_live_run_reports_no_dry_run_store(store: Store, tmp_path: Path) -> None:
+    """A live run reports an empty dry-run store path and creates no dry-run directory.
+
+    Args:
+        store: The real store the live run writes to.
+        tmp_path: Pytest temporary directory that must stay free of a dry-run directory.
+
+    Returns:
+        None.
+    """
+    s = run_pipeline(
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        mails=load_mails(),
+        swarm=FakeSwarm(),
+        store=store,
+        actions=FakeActions(store),
+        dry_run=False,
+    )
+    assert s.dry_run_store == ""
+    assert not (tmp_path / "dry_runs").exists()
 
 
 def test_live_run_flags_and_auto_unsubscribes_only_gated(store):
@@ -193,10 +246,10 @@ def test_undecided_mails_get_no_actions(store):
     assert not store.is_decided("m01")
 
 
-def test_failed_batch_is_marked_undecided_and_run_is_partial(store):
+def test_failed_batch_is_marked_undecided_and_run_is_partial(store, tmp_path):
     swarm = FakeSwarm(fail_on_call=1)
     s = run_pipeline(
-        settings=Settings(batch_size=6),
+        settings=Settings(batch_size=6, dry_run_dir=tmp_path / "dry_runs"),
         mails=load_mails(),
         swarm=swarm,
         store=store,
@@ -205,8 +258,9 @@ def test_failed_batch_is_marked_undecided_and_run_is_partial(store):
     )
     assert len(swarm.calls) == 2
     assert s.undecided == 6 and s.processed == 6
-    assert store.latest_run().status == "partial"
-    assert store.get_mail("m01") is not None and not store.is_decided("m01")
+    dry = Store(Path(s.dry_run_store))
+    assert dry.latest_run().status == "partial"
+    assert dry.get_mail("m01") is not None and not dry.is_decided("m01")
 
 
 def _pending(store, mail_id, kind):
@@ -280,17 +334,18 @@ def test_fetch_for_run_backfills_until_first_live_run(store):
     assert f.calls == [(720, 50)]
 
 
-def _dry_then_live(store):
+def _dry_then_live(store, tmp_path):
     swarm, actions = FakeSwarm(), FakeActions(store)
-    kw = {"settings": Settings(), "mails": load_mails(), "swarm": swarm, "store": store}
+    settings = Settings(dry_run_dir=tmp_path / "dry_runs")
+    kw = {"settings": settings, "mails": load_mails(), "swarm": swarm, "store": store}
     run_pipeline(**kw, actions=actions, dry_run=True)
     live = run_pipeline(**kw, actions=actions, dry_run=False)
     return swarm, actions, live
 
 
-def test_dry_run_then_live_applies_actions(store):
-    swarm, actions, live = _dry_then_live(store)
-    assert len(swarm.calls) == 1
+def test_dry_run_then_live_applies_actions(store, tmp_path):
+    swarm, actions, live = _dry_then_live(store, tmp_path)
+    assert len(swarm.calls) == 2
     assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["m01", "m02"]
     assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["m09", "m10"]
     assert live.auto_unsubscribed == 2
@@ -298,11 +353,11 @@ def test_dry_run_then_live_applies_actions(store):
     assert store.list_unapplied_decisions() == []
 
 
-def test_live_run_does_not_reapply(store):
-    _, actions, _ = _dry_then_live(store)
+def test_live_run_does_not_reapply(store, tmp_path):
+    _, actions, _ = _dry_then_live(store, tmp_path)
     before = len(actions.calls)
     run_pipeline(
-        settings=Settings(),
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         mails=load_mails(),
         swarm=FakeSwarm(),
         store=store,
@@ -313,11 +368,24 @@ def test_live_run_does_not_reapply(store):
 
 
 def test_resolved_approval_not_recreated_by_live_run(store):
+    """A rejected approval is not recreated when unapplied decisions are applied again.
+
+    Unapplied decisions only remain after a live run that crashed mid-apply, so the test
+    simulates that by clearing the applied flag after a live run.
+
+    Args:
+        store: The real store.
+
+    Returns:
+        None.
+    """
     actions = FakeActions(store)
     kw = {"settings": Settings(), "mails": load_mails(), "swarm": FakeSwarm(), "store": store}
-    run_pipeline(**kw, actions=actions, dry_run=True)
-    for a in store.list_approvals():
-        resolve_approval(store, actions, a.id, False)
+    run_pipeline(**kw, actions=actions, dry_run=False)
+    for approval in store.list_approvals():
+        resolve_approval(store, actions, approval.id, False)
+    store.db.execute("UPDATE decisions SET applied = 0")
+    store.db.commit()
     live = run_pipeline(**kw, actions=actions, dry_run=False)
     assert store.list_approvals() == []
     assert live.approvals_added == 0
@@ -325,8 +393,8 @@ def test_resolved_approval_not_recreated_by_live_run(store):
 
 def test_digest_not_blank_after_rerun(store):
     kw = {"settings": Settings(), "mails": load_mails(), "swarm": FakeSwarm(), "store": store}
-    run_pipeline(**kw, actions=None, dry_run=True)
-    s = run_pipeline(**kw, actions=None, dry_run=True)
+    run_pipeline(**kw, actions=FakeActions(store), dry_run=False)
+    s = run_pipeline(**kw, actions=FakeActions(store), dry_run=False)
     assert s.digest == "No new mail since the last run."
     assert store.latest_run().digest == "No new mail since the last run."
 
@@ -338,8 +406,8 @@ def test_all_undecided_batch_marks_partial(store):
         mails=load_mails(),
         swarm=FakeSwarm(skip=ids),
         store=store,
-        actions=None,
-        dry_run=True,
+        actions=FakeActions(store),
+        dry_run=False,
     )
     assert s.undecided == 12
     assert store.latest_run().status == "partial"
@@ -361,7 +429,7 @@ def test_partial_live_run_keeps_backfill(store):
 
 
 def test_undecided_mails_retried_next_run(store):
-    kw = {"settings": Settings(), "store": store, "actions": None, "dry_run": True}
+    kw = {"settings": Settings(), "store": store, "actions": FakeActions(store), "dry_run": False}
     run_pipeline(**kw, mails=load_mails(), swarm=FakeSwarm(skip={"m01", "m03"}))
     swarm = FakeSwarm()
     s = run_pipeline(**kw, mails=[], swarm=swarm)
@@ -433,14 +501,14 @@ def test_approve_action_exception_marks_failed(store):
     assert store.get_approval(aid).status == "failed"
 
 
-def test_refuses_when_run_in_progress(store):
+def test_refuses_when_run_in_progress(store, tmp_path):
     from pigeon.pipeline import RunInProgress
 
     store.start_run(dry_run=False)  # e.g. a cron run in another process
     swarm = FakeSwarm()
     with pytest.raises(RunInProgress):
         run_pipeline(
-            settings=Settings(),
+            settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
             mails=load_mails(),
             swarm=swarm,
             store=store,
@@ -487,3 +555,70 @@ def test_fetch_window_covers_gap_since_last_run(store):
     fetch_for_run(f, store, Settings(lookback_hours=24), now=t0 + timedelta(hours=3))
     fetch_for_run(f, store, Settings(lookback_hours=24), now=t0 + timedelta(days=90))
     assert f.calls == [(50, 500), (24, 500), (720, 500)]
+
+
+def test_dry_run_keeps_only_newest_stores(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three dry runs with `dry_run_keep=2` leave only the two newest snapshot files.
+
+    Args:
+        store: The real store, which dry runs must not change.
+        tmp_path: Pytest temporary directory holding the dry-run directory.
+        monkeypatch: Pytest fixture used to give each dry run a known timestamp.
+
+    Returns:
+        None.
+    """
+    stamps = iter(["20261201T000000Z", "20261202T000000Z", "20261203T000000Z"])
+    monkeypatch.setattr("pigeon.pipeline.dry_run_stamp", lambda: next(stamps))
+    dry_dir = tmp_path / "dry_runs"
+    settings = Settings(dry_run_dir=dry_dir, dry_run_keep=2)
+    written: list[Path] = []
+    for _ in range(3):
+        summary = run_pipeline(
+            settings=settings,
+            mails=load_mails(),
+            swarm=FakeSwarm(),
+            store=store,
+            actions=None,
+            dry_run=True,
+        )
+        written.append(Path(summary.dry_run_store))
+    remaining = sorted(path.name.split("-")[0] for path in dry_dir.glob("*.db"))
+    assert remaining == ["20261202T000000Z", "20261203T000000Z"]
+    assert not written[0].exists()
+    assert written[2].is_file()
+
+
+def test_dry_run_on_populated_store_skips_decided_mails(store: Store, tmp_path: Path) -> None:
+    """A dry run starts from the real store, so mails already decided there are skipped.
+
+    Args:
+        store: The real store, populated by a live run first.
+        tmp_path: Pytest temporary directory holding the dry-run directory.
+
+    Returns:
+        None.
+    """
+    run_pipeline(
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        mails=load_mails(),
+        swarm=FakeSwarm(),
+        store=store,
+        actions=FakeActions(store),
+        dry_run=False,
+    )
+    swarm = FakeSwarm()
+    summary = run_pipeline(
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        mails=load_mails(),
+        swarm=swarm,
+        store=store,
+        actions=FakeActions(store),
+        dry_run=True,
+    )
+    assert swarm.calls == []
+    assert summary.processed == 0
+    assert summary.digest == "No new mail since the last run."
+    assert Path(summary.dry_run_store).is_file()

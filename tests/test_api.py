@@ -63,6 +63,20 @@ class FakeSwarm:
     pass
 
 
+@pytest.fixture(autouse=True)
+def run_from_tmp_dir(tmp_path, monkeypatch):
+    """Run each test from its temporary directory, so a default `dry_runs/` never lands in the repo.
+
+    Args:
+        tmp_path: Pytest temporary directory for the test.
+        monkeypatch: Pytest fixture used to change the working directory.
+
+    Returns:
+        None.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def store(tmp_path):
     return Store(tmp_path / "api.db")
@@ -216,7 +230,7 @@ def test_actions_limit(client, store):
     assert set(rows[0]) == {"id", "mail_id", "action", "status", "detail", "at"}
 
 
-def test_post_runs_dry_run(store, monkeypatch):
+def test_post_runs_dry_run(store, monkeypatch, tmp_path):
     seen = {}
 
     def fake_run_pipeline(**kw):
@@ -227,7 +241,8 @@ def test_post_runs_dry_run(store, monkeypatch):
     mails = [make_mail("m1")]
     swarm = FakeSwarm()
     deps = Deps(
-        store=store, settings=Settings(), actions=lambda: pytest.fail("no gmail actions"),
+        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        actions=lambda: pytest.fail("no gmail actions"),
         swarm=lambda: swarm, reply=lambda: FakeReply(), fetch_mails=lambda: mails,
     )  # fmt: skip
     c = TestClient(create_app(deps))
@@ -239,6 +254,34 @@ def test_post_runs_dry_run(store, monkeypatch):
     assert seen["actions"] is None
     assert seen["swarm"] is swarm
     assert seen["mails"] == mails
+
+
+def test_post_runs_reports_dry_run_store(store, monkeypatch, tmp_path):
+    """The /runs response carries `dry_run_store`: the path for dry runs, empty for live.
+
+    Args:
+        store: The real store the API serves.
+        monkeypatch: Pytest fixture used to stub the pipeline.
+        tmp_path: Pytest temporary directory for the dry-run directory.
+
+    Returns:
+        None.
+    """
+
+    def fake_run_pipeline(**kw):
+        if kw["dry_run"]:
+            return RunSummary(run_id="r1", dry_run_store="/snap/x.db")
+        return RunSummary(run_id="r2")
+
+    monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
+    deps = Deps(
+        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        actions=lambda: FakeActions(), swarm=lambda: FakeSwarm(), reply=lambda: FakeReply(),
+        fetch_mails=list,
+    )  # fmt: skip
+    c = TestClient(create_app(deps))
+    assert c.post("/runs", json={"dry_run": True}).json()["dry_run_store"] == "/snap/x.db"
+    assert c.post("/runs", json={"dry_run": False}).json()["dry_run_store"] == ""
 
 
 def test_post_runs_live_uses_actions(client, actions, monkeypatch):
@@ -300,7 +343,7 @@ def test_post_runs_requires_body(store):
     assert c.post("/runs", json={}).status_code == 422
 
 
-def test_post_runs_concurrent_returns_409(store, monkeypatch):
+def test_post_runs_concurrent_returns_409(store, monkeypatch, tmp_path):
     import threading
 
     started, release = threading.Event(), threading.Event()
@@ -312,7 +355,8 @@ def test_post_runs_concurrent_returns_409(store, monkeypatch):
 
     monkeypatch.setattr("pigeon.api.run_pipeline", slow_pipeline)
     deps = Deps(
-        store=store, settings=Settings(), actions=lambda: FakeActions(),
+        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        actions=lambda: FakeActions(),
         swarm=lambda: FakeSwarm(), reply=lambda: FakeReply(), fetch_mails=list,
     )  # fmt: skip
     c = TestClient(create_app(deps))
@@ -329,7 +373,7 @@ def test_post_runs_concurrent_returns_409(store, monkeypatch):
     assert c.post("/runs", json={"dry_run": True}).status_code == 200
 
 
-def test_run_lock_released_by_worker(store):
+def test_run_lock_released_by_worker(store, tmp_path):
     calls = []
 
     def swarm():
@@ -339,7 +383,8 @@ def test_run_lock_released_by_worker(store):
         return FakeSwarm()
 
     deps = Deps(
-        store=store, settings=Settings(), actions=lambda: FakeActions(), swarm=swarm,
+        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        actions=lambda: FakeActions(), swarm=swarm,
         reply=lambda: FakeReply(), fetch_mails=list,
     )  # fmt: skip
     c = TestClient(create_app(deps))
@@ -348,10 +393,11 @@ def test_run_lock_released_by_worker(store):
     assert c.post("/runs", json={"dry_run": True}).status_code == 200
 
 
-def test_post_runs_409_when_run_in_progress_elsewhere(store):
+def test_post_runs_409_when_run_in_progress_elsewhere(store, tmp_path):
     store.start_run(False)  # a CLI/cron run in another process
     deps = Deps(
-        store=store, settings=Settings(), actions=lambda: FakeActions(),
+        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        actions=lambda: FakeActions(),
         swarm=lambda: FakeSwarm(), reply=lambda: FakeReply(),
         fetch_mails=lambda: pytest.fail("must not fetch"),
     )  # fmt: skip
