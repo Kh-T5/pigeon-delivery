@@ -6,11 +6,14 @@ import re
 import threading
 from email.errors import HeaderParseError
 from email.message import EmailMessage
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest
 
+from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem
 
@@ -48,9 +51,20 @@ class GmailActions:
         self._labels: dict[str, str] | None = None
 
     # -- helpers
-    def _execute(self, request):
+    def _execute(self, request: HttpRequest) -> dict[str, Any]:
+        """Run one Gmail request while holding the shared lock.
+
+        Rate-limited (429, 403 rateLimitExceeded) and 5xx responses are retried by
+        googleapiclient with exponential backoff, up to `GMAIL_REQUEST_RETRIES` times.
+
+        Args:
+            request: Unexecuted googleapiclient request.
+
+        Returns:
+            The decoded JSON response.
+        """
         with self._lock:
-            return request.execute()
+            return request.execute(num_retries=GMAIL_REQUEST_RETRIES)
 
     def _fail(self, mail_id: str, action: str, e: Exception) -> None:
         detail = _describe(e)
