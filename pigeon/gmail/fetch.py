@@ -201,8 +201,8 @@ class GmailFetcher:
         """Report whether the user has ever sent mail to an address.
 
         Answers are memoized per fetcher instance. Only a positive answer is cached in
-        the store, because the user may write to the sender later. An address that is unsafe to put in a search query counts as
-        sent, which blocks auto-unsubscribe.
+        the store, because the user may write to the sender later. An address that is
+        unsafe to put in a search query counts as sent, which blocks auto-unsubscribe.
 
         Args:
             sender_address: Address to look up. Compared case-insensitively.
