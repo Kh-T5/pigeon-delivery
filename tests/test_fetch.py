@@ -1,3 +1,4 @@
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -134,7 +135,7 @@ def test_has_sent_to_does_not_cache_false(tmp_path):
     f = GmailFetcher(svc, store, "me@x.com", 2000)
     assert f.has_sent_to("a@x.com") is False
     assert f.has_sent_to("a@x.com") is False
-    assert svc.calls == 2
+    assert svc.calls == 1
     assert store.get_sent_cache("a@x.com") is None
 
 
@@ -284,3 +285,100 @@ def test_execute_passes_retry_budget(tmp_path):
     fetcher = GmailFetcher(FullFake(), Store(tmp_path / "t.db"), "me@x.com", 2000)
     fetcher._execute(request)
     assert request.num_retries_seen == [GMAIL_REQUEST_RETRIES] == [6]
+
+
+class CountingFake(FullFake):
+    """FullFake that records every threads.get id and every Sent search query."""
+
+    def __init__(self, pages: dict[str | None, dict[str, Any]], raws: dict[str, dict]) -> None:
+        """Serve the given inbox pages and raw messages.
+
+        Args:
+            pages: Inbox list pages keyed by page token.
+            raws: Raw Gmail message payloads keyed by message id.
+        """
+        super().__init__()
+        self.pages = pages
+        self._raw = raws
+        self.thread_requests: list[str] = []
+
+    def get(self, **kwargs: Any) -> _Call2:
+        """Record threads.get ids and delegate to the parent fake.
+
+        Args:
+            **kwargs: Arguments of the Gmail get call.
+
+        Returns:
+            A request object whose execute returns the response.
+        """
+        if self._kind == "threads":
+            self.thread_requests.append(kwargs["id"])
+        return super().get(**kwargs)
+
+    def sent_queries(self) -> list[str]:
+        """Return the Sent search queries seen so far.
+
+        Returns:
+            Queries that start with `in:sent`.
+        """
+        return [query for query in self.queries if query.startswith("in:sent")]
+
+
+def _raw_message(mail_id: str, thread_id: str) -> dict:
+    """Build a plain Gmail payload with the given message and thread ids.
+
+    Args:
+        mail_id: Message id to set.
+        thread_id: Thread id to set.
+
+    Returns:
+        A deep copy of the plain fixture with the ids replaced.
+    """
+    raw = copy.deepcopy(load("plain"))
+    raw["id"] = mail_id
+    raw["threadId"] = thread_id
+    return raw
+
+
+def test_first_message_in_thread_skips_threads_get(tmp_path):
+    """A message whose id equals its thread id is the thread starter, so no threads.get."""
+    raws = {"t1": _raw_message("t1", "t1")}
+    svc = CountingFake({None: {"messages": [{"id": "t1"}]}}, raws)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    items = fetcher.fetch_recent(24, 5)
+    assert svc.thread_requests == []
+    assert [item.signals.thread_started_by_user for item in items] == [False]
+
+
+def test_first_message_from_user_is_thread_starter_without_api_call(tmp_path):
+    """A first message sent by the user is marked as started by the user, with no threads.get."""
+    raw = _raw_message("t2", "t2")
+    raw["payload"]["headers"] = [
+        {"name": "From", "value": "Me <ME@x.com>"} if h["name"] == "From" else h
+        for h in raw["payload"]["headers"]
+    ]
+    svc = CountingFake({None: {"messages": [{"id": "t2"}]}}, {"t2": raw})
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    items = fetcher.fetch_recent(24, 5)
+    assert svc.thread_requests == []
+    assert [item.signals.thread_started_by_user for item in items] == [True]
+
+
+def test_non_first_messages_share_one_threads_get(tmp_path):
+    """Two non-first messages in one thread trigger a single threads.get, memoized per thread."""
+    raws = {"a2": _raw_message("a2", "t_shared"), "a3": _raw_message("a3", "t_shared")}
+    svc = CountingFake({None: {"messages": [{"id": "a2"}, {"id": "a3"}]}}, raws)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    items = fetcher.fetch_recent(24, 5)
+    assert svc.thread_requests == ["t_shared"]
+    assert [item.signals.thread_started_by_user for item in items] == [False, False]
+
+
+def test_has_sent_to_queried_once_per_sender(tmp_path):
+    """Two mails from the same sender trigger one Sent search."""
+    raws = {"a2": _raw_message("a2", "t_a2"), "a3": _raw_message("a3", "t_a3")}
+    svc = CountingFake({None: {"messages": [{"id": "a2"}, {"id": "a3"}]}}, raws)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    items = fetcher.fetch_recent(24, 5)
+    assert len(svc.sent_queries()) == 1
+    assert [item.signals.user_has_sent_to_sender for item in items] == [False, False]

@@ -179,6 +179,8 @@ class GmailFetcher:
         self.user_email = user_email.lower()
         self.body_limit = body_limit
         self._lock: Any = lock if lock is not None else threading.RLock()
+        self._sent_to_cache: dict[str, bool] = {}
+        self._thread_started_cache: dict[str, bool] = {}
 
     def _execute(self, request: HttpRequest) -> dict[str, Any]:
         """Run one Gmail request while holding the shared lock.
@@ -198,8 +200,8 @@ class GmailFetcher:
     def has_sent_to(self, sender_address: str) -> bool:
         """Report whether the user has ever sent mail to an address.
 
-        Only a positive answer is cached in the store, because the user may write to
-        the sender later. An address that is unsafe to put in a search query counts as
+        Answers are memoized per fetcher instance. Only a positive answer is cached in
+        the store, because the user may write to the sender later. An address that is unsafe to put in a search query counts as
         sent, which blocks auto-unsubscribe.
 
         Args:
@@ -211,6 +213,19 @@ class GmailFetcher:
         sender_address = sender_address.lower()
         if not _SAFE_ADDR.match(sender_address):
             return True
+        if sender_address not in self._sent_to_cache:
+            self._sent_to_cache[sender_address] = self._query_has_sent_to(sender_address)
+        return self._sent_to_cache[sender_address]
+
+    def _query_has_sent_to(self, sender_address: str) -> bool:
+        """Ask Gmail whether Sent mail is addressed to a sender, using the store cache first.
+
+        Args:
+            sender_address: Lowercase, query-safe address.
+
+        Returns:
+            True when the store cache or a Sent search finds the sender.
+        """
         if self.store.get_sent_cache(sender_address):
             return True
         response = self._execute(
@@ -224,7 +239,20 @@ class GmailFetcher:
         return has_sent
 
     def _thread_started_by_user(self, thread_id: str) -> bool:
-        """Report whether the first message of a thread was sent by the user.
+        """Report whether the first message of a thread was sent by the user, memoized.
+
+        Args:
+            thread_id: Gmail thread identifier.
+
+        Returns:
+            True when the first message of the thread is From the user.
+        """
+        if thread_id not in self._thread_started_cache:
+            self._thread_started_cache[thread_id] = self._query_thread_started_by_user(thread_id)
+        return self._thread_started_cache[thread_id]
+
+    def _query_thread_started_by_user(self, thread_id: str) -> bool:
+        """Fetch the thread metadata from Gmail and compare the first sender with the user.
 
         Args:
             thread_id: Gmail thread identifier.
@@ -289,7 +317,11 @@ class GmailFetcher:
                     self.service.users().messages().get(userId="me", id=message_id, format="full")
                 )
                 item = parse_message(raw, self.user_email, self.body_limit)
-                item.signals.thread_started_by_user = self._thread_started_by_user(item.thread_id)
+                if item.id == item.thread_id:
+                    started_by_user = item.from_addr == self.user_email
+                else:
+                    started_by_user = self._thread_started_by_user(item.thread_id)
+                item.signals.thread_started_by_user = started_by_user
             except HttpError as error:
                 if error.status_code != 404:
                     raise
