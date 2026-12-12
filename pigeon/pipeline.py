@@ -14,7 +14,7 @@ from pigeon.gmail.actions import GmailActions
 from pigeon.gmail.fetch import GmailFetcher
 from pigeon.policy import UnsubAction, evaluate_unsubscribe
 from pigeon.store import Approval, Store
-from pigeon.swarm.run import BatchRunner
+from pigeon.swarm.run import BatchRunner, SwarmAccountError
 from pigeon.swarm.schema import Decision, MailItem
 
 log = logging.getLogger(__name__)
@@ -254,11 +254,14 @@ def _execute_run(
     """Decide the work list batch by batch, apply the decisions and close the run.
 
     Each batch goes to the swarm. A batch that raises marks all its mails undecided and
-    makes the run `partial`. Decisions are saved, then applied with `_apply`. On a live run
-    every applied decision is marked applied. A live run also applies decisions still
-    unapplied in the store, which only a live run that crashed mid-apply leaves behind.
-    A dry run never applies anything and never calls Gmail. The run is closed with status
-    `ok` when every batch ran and nothing is undecided, otherwise `partial`.
+    makes the run `partial`. A `SwarmAccountError` (billing, authentication or permission)
+    stops the run: the failing batch and every later batch are marked undecided, no further
+    batch is sent, and the run is closed `failed` with a digest starting with "Run stopped:".
+    Decisions are saved, then applied with `_apply`. On a live run every applied decision is
+    marked applied. A live run also applies decisions still unapplied in the store, which
+    only a live run that crashed mid-apply leaves behind, even after a stop. A dry run never
+    applies anything and never calls Gmail. Otherwise the run is closed with status `ok` when
+    every batch ran and nothing is undecided, else `partial`.
 
     Args:
         run_id: Identifier of the `runs` row opened by `run_pipeline`.
@@ -279,11 +282,19 @@ def _execute_run(
 
     digests: list[str] = []
     all_ran = True
+    stop_message: str | None = None
     size = settings.batch_size
     for start in range(0, len(todo), size):
         batch = todo[start : start + size]
         try:
             parsed = swarm.run_batch(batch)
+        except SwarmAccountError as error:
+            stop_message = str(error)
+            remaining = todo[start:]
+            for mail in remaining:
+                store.mark_undecided(run_id, mail.id)
+            summary.undecided += len(remaining)
+            break
         except Exception:
             log.exception("swarm batch failed")
             all_ran = False
@@ -317,8 +328,15 @@ def _execute_run(
             _apply(mail, decision, settings, store, actions, summary, dry_run=False)
             store.mark_applied(mail.id)
 
+    if stop_message is not None:
+        digests.insert(0, f"Run stopped: {stop_message}")
     summary.digest = "\n\n".join(digests) if todo else NO_NEW_MAIL
-    status = "ok" if all_ran and summary.undecided == 0 else "partial"
+    if stop_message is not None:
+        status = "failed"
+    elif all_ran and summary.undecided == 0:
+        status = "ok"
+    else:
+        status = "partial"
     store.finish_run(run_id, status, summary.digest)
     return summary
 

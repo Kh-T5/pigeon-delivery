@@ -18,6 +18,29 @@ from pigeon.swarm.schema import Decision, MailItem
 BETA = "managed-agents-2026-04-01"
 DECISIONS_FILE = "decisions.json"
 LIST_RETRIES = 3  # extra listings after the first, 1 s apart (indexing lag)
+FATAL_ERROR_TYPES = frozenset({"billing_error", "authentication_error", "permission_error"})
+
+
+def is_account_error(error: anthropic.APIStatusError) -> bool:
+    """Tell whether an API error means the account cannot make requests at all.
+
+    A zero credit balance is refused when the session is created, as a 400
+    `invalid_request_error` whose message mentions the credit balance, not as a
+    `billing_error` event inside the session.
+
+    Args:
+        error: The error raised by the Anthropic client.
+
+    Returns:
+        True for authentication, permission and credit-balance errors.
+    """
+    if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return True
+    body = error.body if isinstance(error.body, dict) else {}
+    inner = body.get("error") if isinstance(body.get("error"), dict) else {}
+    if inner.get("type") in FATAL_ERROR_TYPES:
+        return True
+    return "credit balance" in str(error.message).lower()
 
 
 def session_budget(budget_cents: int) -> dict:
@@ -47,6 +70,10 @@ def deny_confirmations(
 
 class DecisionsFormatError(Exception):
     """decisions.json is missing or its top level is unusable."""
+
+
+class SwarmAccountError(Exception):
+    """The Anthropic account cannot run sessions (billing, authentication or permission)."""
 
 
 @dataclass
@@ -135,6 +162,26 @@ class SwarmRunner:
 
         Returns:
             The parsed decisions. Mails without a usable decision are listed as undecided.
+
+        Raises:
+            SwarmAccountError: If the session reports a fatal account error, or the API
+                refuses a request for one (authentication, permission or credit balance).
+        """
+        try:
+            return self._decide(mails)
+        except anthropic.APIStatusError as error:
+            if is_account_error(error):
+                raise SwarmAccountError(error.message) from error
+            raise
+
+    def _decide(self, mails: list[MailItem]) -> ParsedBatch:
+        """Run the coordinator session for one batch, with one correction retry.
+
+        Args:
+            mails: The mails of the batch.
+
+        Returns:
+            The parsed decisions. Mails without a usable decision are listed as undecided.
         """
         expected = {m.id for m in mails}
         all_undecided = ParsedBatch(undecided=set(expected))
@@ -176,6 +223,9 @@ class SwarmRunner:
         Returns:
             How the turn ended: `end_turn`, `budget_reached`, `retries_exhausted` or
             `terminated`.
+
+        Raises:
+            SwarmAccountError: If the session reports a fatal account error.
         """
         open_runs: set[str] = set()
         with self.client.beta.sessions.events.stream(session_id, betas=[BETA]) as stream:
@@ -209,6 +259,11 @@ class SwarmRunner:
                             return reason
                     case "session.status_terminated":
                         return "terminated"
+                    case "session.error":
+                        error_type = getattr(getattr(event, "error", None), "type", "")
+                        if error_type in FATAL_ERROR_TYPES:
+                            message = getattr(event.error, "message", "") or error_type
+                            raise SwarmAccountError(message)
         return "terminated"  # stream closed without a final idle
 
     def _deny(self, session_id: str, stop_reason) -> None:

@@ -6,7 +6,7 @@ import pytest
 from pigeon.config import Settings
 from pigeon.pipeline import fetch_for_run, resolve_approval, run_pipeline
 from pigeon.store import Store
-from pigeon.swarm.run import ParsedBatch
+from pigeon.swarm.run import ParsedBatch, SwarmAccountError
 from pigeon.swarm.schema import Category, Decision, MailItem
 
 FIXTURE = Path(__file__).parent / "fixtures" / "inbox.json"
@@ -49,15 +49,18 @@ CANNED = {
 
 
 class FakeSwarm:
-    def __init__(self, skip=(), fail_on_call=None):
+    def __init__(self, skip=(), fail_on_call=None, account_error_on_call=None):
         self.skip = set(skip)
         self.calls = []
         self.fail_on_call = fail_on_call
+        self.account_error_on_call = account_error_on_call
 
     def run_batch(self, mails):
         self.calls.append([m.id for m in mails])
         if self.fail_on_call == len(self.calls):
             raise RuntimeError("boom")
+        if self.account_error_on_call == len(self.calls):
+            raise SwarmAccountError("Your credit balance is too low")
         ds = [CANNED[m.id] for m in mails if m.id not in self.skip]
         return ParsedBatch(
             decisions=ds,
@@ -622,3 +625,39 @@ def test_dry_run_on_populated_store_skips_decided_mails(store: Store, tmp_path: 
     assert summary.processed == 0
     assert summary.digest == "No new mail since the last run."
     assert Path(summary.dry_run_store).is_file()
+
+
+def test_account_error_stops_run_and_marks_rest_undecided(store, tmp_path):
+    swarm = FakeSwarm(account_error_on_call=2)
+    summary = run_pipeline(
+        settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
+        mails=load_mails(),
+        swarm=swarm,
+        store=store,
+        actions=FakeActions(store),
+        dry_run=False,
+    )
+    assert len(swarm.calls) == 2
+    assert summary.processed == 5 and summary.undecided == 7
+    assert [m.id for m in load_mails() if not store.is_decided(m.id)] == [
+        m.id for m in load_mails()[5:]
+    ]
+    assert summary.digest.startswith("Run stopped: ")
+    assert "credit balance is too low" in summary.digest
+    run = store.latest_run()
+    assert run.status == "failed" and run.digest == summary.digest
+
+
+def test_account_error_on_first_batch_sends_no_further_batch(store, tmp_path):
+    swarm = FakeSwarm(account_error_on_call=1)
+    summary = run_pipeline(
+        settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
+        mails=load_mails(),
+        swarm=swarm,
+        store=store,
+        actions=None,
+        dry_run=True,
+    )
+    assert len(swarm.calls) == 1
+    assert summary.processed == 0 and summary.undecided == 12
+    assert Store(Path(summary.dry_run_store)).latest_run().status == "failed"
