@@ -144,9 +144,11 @@ A dry run never changes the server state. It takes no Gmail actions, and its mai
 {
   "run_id": "9f1c...e2", "processed": 38, "flagged": 5, "auto_unsubscribed": 2,
   "approvals_added": 4, "undecided": 0, "digest": "# Today\n...",
-  "dry_run_store": "dry_runs/20261210T093000Z-1a2b3c4d.db"
+  "dry_run_store": "dry_runs/20261210T093000Z-1a2b3c4d.db", "status": "ok"
 }
 ```
+
+`status` is the run's final status: `ok` (every batch ran, nothing undecided), `partial` (some mails left undecided, retried next run) or `failed` (the run was stopped, for example by an Anthropic credit, authentication or permission error; `digest` then starts with `Run stopped:`).
 
 `dry_run_store` is a string: the path of the dry-run database file for a dry run, and `""` for a live run.
 

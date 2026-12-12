@@ -647,6 +647,7 @@ def test_account_error_stops_run_and_marks_rest_undecided(store, tmp_path):
     assert "credit balance is too low" in summary.digest
     run = store.latest_run()
     assert run.status == "failed" and run.digest == summary.digest
+    assert summary.status == "failed"
 
 
 def test_account_error_on_first_batch_sends_no_further_batch(store, tmp_path):

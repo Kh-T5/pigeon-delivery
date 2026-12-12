@@ -45,6 +45,7 @@ class RunSummary:
         undecided: Mails the swarm could not decide, left for the next run.
         digest: Markdown digest of the run, or the no-new-mail notice.
         dry_run_store: Path of the per-run dry-run database, empty for live runs.
+        status: Final status of the run: `ok`, `partial` or `failed`.
     """
 
     run_id: str
@@ -55,6 +56,7 @@ class RunSummary:
     undecided: int = 0
     digest: str = ""
     dry_run_store: str = ""
+    status: str = ""
 
 
 def fetch_window(
@@ -377,6 +379,7 @@ def _execute_run(
         status = "ok"
     else:
         status = "partial"
+    summary.status = status
     store.finish_run(run_id, status, summary.digest)
     return summary
 
