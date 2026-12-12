@@ -18,6 +18,7 @@ from pigeon.store import Store
 from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo
 
 _SAFE_ADDR = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
+GMAIL_REQUEST_RETRIES: int = 6
 
 
 def normalize_addr(value: str) -> tuple[str, str]:
@@ -182,6 +183,9 @@ class GmailFetcher:
     def _execute(self, request: HttpRequest) -> dict[str, Any]:
         """Run one Gmail request while holding the shared lock.
 
+        Rate-limited (429, 403 rateLimitExceeded) and 5xx responses are retried by
+        googleapiclient with exponential backoff, up to `GMAIL_REQUEST_RETRIES` times.
+
         Args:
             request: Unexecuted googleapiclient request.
 
@@ -189,7 +193,7 @@ class GmailFetcher:
             The decoded JSON response.
         """
         with self._lock:
-            return request.execute()
+            return request.execute(num_retries=GMAIL_REQUEST_RETRIES)
 
     def has_sent_to(self, sender_address: str) -> bool:
         """Report whether the user has ever sent mail to an address.

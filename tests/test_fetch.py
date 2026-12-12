@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from pigeon.gmail.fetch import (
+    GMAIL_REQUEST_RETRIES,
     GmailFetcher,
     html_to_text,
     normalize_addr,
@@ -97,7 +99,7 @@ class _Call:
     def __init__(self, fake, result):
         self.fake, self.result = fake, result
 
-    def execute(self):
+    def execute(self, num_retries: int = 0):
         self.fake.calls += 1
         return self.result
 
@@ -195,7 +197,7 @@ class _Call2:
     def __init__(self, r):
         self.r = r
 
-    def execute(self):
+    def execute(self, num_retries: int = 0):
         return self.r
 
 
@@ -222,7 +224,7 @@ class _Raise:
     def __init__(self, status):
         self.status = status
 
-    def execute(self):
+    def execute(self, num_retries: int = 0):
         raise _http_error(self.status)
 
 
@@ -254,3 +256,31 @@ def test_fetch_other_http_errors_propagate(tmp_path):
     f = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
     with pytest.raises(HttpError):
         f.fetch_recent(24, 3)
+
+
+def test_execute_passes_retry_budget(tmp_path):
+    """_execute asks googleapiclient to retry rate-limited requests with the shared budget."""
+
+    class RecordingRequest:
+        """Request fake that records the num_retries it was executed with."""
+
+        def __init__(self) -> None:
+            """Start with no recorded retry budget."""
+            self.num_retries_seen: list[int] = []
+
+        def execute(self, num_retries: int = 0) -> dict[str, Any]:
+            """Record the retry budget and return an empty response.
+
+            Args:
+                num_retries: Retry budget passed by the fetcher.
+
+            Returns:
+                An empty dict.
+            """
+            self.num_retries_seen.append(num_retries)
+            return {}
+
+    request = RecordingRequest()
+    fetcher = GmailFetcher(FullFake(), Store(tmp_path / "t.db"), "me@x.com", 2000)
+    fetcher._execute(request)
+    assert request.num_retries_seen == [GMAIL_REQUEST_RETRIES] == [6]

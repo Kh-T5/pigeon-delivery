@@ -8,6 +8,7 @@ import pytest
 from googleapiclient.errors import HttpError
 
 from pigeon.gmail.actions import GmailActions
+from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, UnsubscribeInfo
 from tests.test_store import make_mail
@@ -17,7 +18,7 @@ class _Req:
     def __init__(self, fn):
         self.fn = fn
 
-    def execute(self):
+    def execute(self, num_retries: int = 0):
         return self.fn()
 
 
@@ -283,7 +284,7 @@ class _OverlapReq:
     def __init__(self, svc, result):
         self.svc, self.result = svc, result
 
-    def execute(self):
+    def execute(self, num_retries: int = 0):
         import time
 
         with self.svc.guard:
@@ -337,3 +338,27 @@ def test_gmail_default_lock_is_private(store):
     a = GmailActions(FakeGmail(), store, httpx.Client())
     b = GmailActions(FakeGmail(), store, httpx.Client())
     assert a._lock is not b._lock
+
+
+def test_execute_passes_retry_budget(tmp_path):
+    """_execute asks googleapiclient to retry rate-limited requests with the shared budget."""
+    seen: list[int] = []
+
+    class RecordingRequest:
+        """Request fake that records the num_retries it was executed with."""
+
+        def execute(self, num_retries: int = 0) -> dict:
+            """Record the retry budget and return an empty response.
+
+            Args:
+                num_retries: Retry budget passed by the actions client.
+
+            Returns:
+                An empty dict.
+            """
+            seen.append(num_retries)
+            return {}
+
+    actions = make_actions(Store(tmp_path / "t.db"), FakeGmail())
+    actions._execute(RecordingRequest())
+    assert seen == [GMAIL_REQUEST_RETRIES]
