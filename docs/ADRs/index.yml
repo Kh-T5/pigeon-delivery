@@ -1,0 +1,13 @@
+# Index of Architecture Decision Records. One entry per ADR, mirroring its frontmatter.
+# Read this first; open an ADR only when its topics or paths match your task.
+adrs:
+  - id: "0001"
+    file: 0001-gmail-rate-limit-retries.md
+    title: Retry Gmail rate limits and minimize quota cost per fetched mail
+    status: accepted
+    date: 2026-12-12
+    amended: []
+    topics: [gmail, quota, rate-limit, fetch, retries]
+    paths:
+      - pigeon/gmail/fetch.py
+      - pigeon/gmail/actions.py
