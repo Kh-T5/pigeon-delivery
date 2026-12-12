@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -661,3 +662,26 @@ def test_account_error_on_first_batch_sends_no_further_batch(store, tmp_path):
     assert len(swarm.calls) == 1
     assert summary.processed == 0 and summary.undecided == 12
     assert Store(Path(summary.dry_run_store)).latest_run().status == "failed"
+
+
+def test_fetch_for_run_logs_window_and_count(store, caplog):
+    caplog.set_level(logging.INFO, logger="pigeon")
+    fetch_for_run(FakeFetcher(), store, Settings(backfill_max=77))
+    assert "fetching mails: backfill, last 720 hours, at most 77" in caplog.text
+    assert "fetched 0 mails in" in caplog.text
+
+
+def test_run_logs_batch_progress(store, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="pigeon")
+    run_pipeline(
+        settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
+        mails=load_mails(),
+        swarm=FakeSwarm(),
+        store=store,
+        actions=None,
+        dry_run=True,
+    )
+    assert "batch 1/3 started (5 mails)" in caplog.text
+    assert "batch 1/3 finished in" in caplog.text and ": 5 decided, 0 undecided" in caplog.text
+    assert "batch 3/3 started (2 mails)" in caplog.text
+    assert "batch 3/3 finished in" in caplog.text

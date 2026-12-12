@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -74,8 +75,25 @@ def _print_summary(summary: RunSummary) -> None:
         print(f"\n{summary.digest}")
 
 
+def _configure_progress_logging() -> None:
+    """Send the `pigeon` logger's INFO progress lines to stderr, leaving other loggers alone.
+
+    Returns:
+        None.
+    """
+    logger = logging.getLogger("pigeon")
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+
+
 def _cmd_run(args, settings: Settings) -> None:
     from pigeon.pipeline import fetch_for_run, run_pipeline
+
+    _configure_progress_logging()
     from pigeon.store import Store
     from pigeon.swarm.schema import MailItem
 

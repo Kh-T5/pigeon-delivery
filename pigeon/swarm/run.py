@@ -153,6 +153,7 @@ class SwarmRunner:
         self.budget_cents = budget_cents
         self.on_event = on_event
         self.sleep = sleep
+        self.list_cost_amount: str | None = None
 
     def run_batch(self, mails: list[MailItem]) -> ParsedBatch:
         """Decide one batch in a fresh session, retrying the output once on a format error.
@@ -167,12 +168,29 @@ class SwarmRunner:
             SwarmAccountError: If the session reports a fatal account error, or the API
                 refuses a request for one (authentication, permission or credit balance).
         """
+        self.list_cost_amount = None
         try:
             return self._decide(mails)
         except anthropic.APIStatusError as error:
             if is_account_error(error):
                 raise SwarmAccountError(error.message) from error
             raise
+        finally:
+            self._report_cost()
+
+    def _report_cost(self) -> None:
+        """Emit the list cost of the last session, when the session reported one.
+
+        Returns:
+            None.
+        """
+        if self.list_cost_amount is None:
+            return
+        try:
+            cents = int(self.list_cost_amount)
+        except ValueError:
+            return
+        self.on_event(f"[cost] batch list cost ${cents / 100:.2f}")
 
     def _decide(self, mails: list[MailItem]) -> ParsedBatch:
         """Run the coordinator session for one batch, with one correction retry.
@@ -264,7 +282,22 @@ class SwarmRunner:
                         if error_type in FATAL_ERROR_TYPES:
                             message = getattr(event.error, "message", "") or error_type
                             raise SwarmAccountError(message)
+                    case "session.usage":
+                        self._remember_cost(event)
         return "terminated"  # stream closed without a final idle
+
+    def _remember_cost(self, event) -> None:
+        """Keep the list cost reported by a `session.usage` event.
+
+        Args:
+            event: The usage event from the session stream.
+
+        Returns:
+            None.
+        """
+        amount = getattr(getattr(getattr(event, "usage", None), "list_cost", None), "amount", None)
+        if amount is not None:
+            self.list_cost_amount = str(amount)
 
     def _deny(self, session_id: str, stop_reason) -> None:
         deny_confirmations(self.client, session_id, stop_reason, self.on_event)

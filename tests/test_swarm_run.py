@@ -267,6 +267,25 @@ def test_other_session_error_keeps_retry_behaviour():
     assert [d.mail_id for d in r.run_batch([mail("a")]).decisions] == ["a"]
 
 
+def test_usage_event_reports_list_cost_once_per_batch():
+    events = [
+        NS(type="session.usage", usage=NS(list_cost=NS(amount="150"))),
+        NS(type="session.usage", usage=NS(list_cost=NS(amount="151"))),
+        idle(),
+    ]
+    c = FakeClient([events], [[("decisions.json", T0, raw(dec("a")))]])
+    r, log = runner(c)
+    r.run_batch([mail("a")])
+    assert [line for line in log if line.startswith("[cost]")] == ["[cost] batch list cost $1.51"]
+
+
+def test_no_usage_event_means_no_cost_line():
+    c = FakeClient([[idle()]], [[("decisions.json", T0, raw(dec("a")))]])
+    r, log = runner(c)
+    r.run_batch([mail("a")])
+    assert not [line for line in log if line.startswith("[cost]")]
+
+
 def _status_error(error_class: type, status: int, message: str, error_type: str):
     """Build an Anthropic status error as the client would raise it.
 
