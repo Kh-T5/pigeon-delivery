@@ -128,6 +128,14 @@ class SwarmRunner:
         self.sleep = sleep
 
     def run_batch(self, mails: list[MailItem]) -> ParsedBatch:
+        """Decide one batch in a fresh session, retrying the output once on a format error.
+
+        Args:
+            mails: The mails of the batch.
+
+        Returns:
+            The parsed decisions. Mails without a usable decision are listed as undecided.
+        """
         expected = {m.id for m in mails}
         all_undecided = ParsedBatch(undecided=set(expected))
         session = self.client.beta.sessions.create(
@@ -159,7 +167,16 @@ class SwarmRunner:
         return all_undecided
 
     def _turn(self, session_id: str, text: str) -> str:
-        """Send a message and stream until the turn is over; return how it ended."""
+        """Send a message and stream until the turn is over; return how it ended.
+
+        Args:
+            session_id: Identifier of the Managed Agents session.
+            text: The user message to send.
+
+        Returns:
+            How the turn ended: `end_turn`, `budget_reached`, `retries_exhausted` or
+            `terminated`.
+        """
         open_runs: set[str] = set()
         with self.client.beta.sessions.events.stream(session_id, betas=[BETA]) as stream:
             self.client.beta.sessions.events.send(
