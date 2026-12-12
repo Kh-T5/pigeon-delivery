@@ -9,9 +9,10 @@ import time
 from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest
 
 from pigeon.store import Store
 from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo
@@ -153,33 +154,80 @@ def parse_message(raw: dict, user_email: str, body_limit: int) -> MailItem:
 
 
 class GmailFetcher:
-    def __init__(self, service, store: Store, user_email: str, body_limit: int, lock=None):
+    """Fetch recent inbox mail from the Gmail API and fill its history signals.
+
+    Every Gmail call goes through `_execute`, which holds the lock shared with
+    `GmailActions` on the same service.
+    """
+
+    def __init__(
+        self, service: Any, store: Store, user_email: str, body_limit: int, lock: Any = None
+    ) -> None:
+        """Store the Gmail service and the settings used to fetch mail.
+
+        Args:
+            service: Authorized Gmail API service object.
+            store: Store that holds the persistent sent cache.
+            user_email: Address of the mailbox owner, compared case-insensitively.
+            body_limit: Maximum number of body characters kept per mail.
+            lock: Lock shared with the other Gmail client on the same service. A new
+                reentrant lock is created when omitted. httplib2 is not thread-safe.
+        """
         self.service = service
         self.store = store
         self.user_email = user_email.lower()
         self.body_limit = body_limit
-        # Shared with GmailActions on the same service: httplib2 is not thread-safe.
-        self._lock = lock if lock is not None else threading.RLock()
+        self._lock: Any = lock if lock is not None else threading.RLock()
 
-    def _execute(self, request):
+    def _execute(self, request: HttpRequest) -> dict[str, Any]:
+        """Run one Gmail request while holding the shared lock.
+
+        Args:
+            request: Unexecuted googleapiclient request.
+
+        Returns:
+            The decoded JSON response.
+        """
         with self._lock:
             return request.execute()
 
-    def has_sent_to(self, addr: str) -> bool:
-        addr = addr.lower()
-        if not _SAFE_ADDR.match(addr):
-            return True  # fail-safe: blocks auto-unsubscribe, no query built from junk
-        if self.store.get_sent_cache(addr):
+    def has_sent_to(self, sender_address: str) -> bool:
+        """Report whether the user has ever sent mail to an address.
+
+        Only a positive answer is cached in the store, because the user may write to
+        the sender later. An address that is unsafe to put in a search query counts as
+        sent, which blocks auto-unsubscribe.
+
+        Args:
+            sender_address: Address to look up. Compared case-insensitively.
+
+        Returns:
+            True when Sent mail is addressed to the sender or the address is unsafe.
+        """
+        sender_address = sender_address.lower()
+        if not _SAFE_ADDR.match(sender_address):
             return True
-        resp = self._execute(
-            self.service.users().messages().list(userId="me", q=f"in:sent to:{addr}", maxResults=1)
+        if self.store.get_sent_cache(sender_address):
+            return True
+        response = self._execute(
+            self.service.users()
+            .messages()
+            .list(userId="me", q=f"in:sent to:{sender_address}", maxResults=1)
         )
-        has_sent = bool(resp.get("messages"))
-        if has_sent:  # never cache False: the user may write to this sender later
-            self.store.set_sent_cache(addr, True)
+        has_sent = bool(response.get("messages"))
+        if has_sent:
+            self.store.set_sent_cache(sender_address, True)
         return has_sent
 
     def _thread_started_by_user(self, thread_id: str) -> bool:
+        """Report whether the first message of a thread was sent by the user.
+
+        Args:
+            thread_id: Gmail thread identifier.
+
+        Returns:
+            True when the first message of the thread is From the user.
+        """
         thread = self._execute(
             self.service.users()
             .threads()
@@ -190,46 +238,58 @@ class GmailFetcher:
                 metadataHeaders=["From"],
             )
         )
-        msgs = thread.get("messages", [])
-        if not msgs:
+        messages = thread.get("messages", [])
+        if not messages:
             return False
-        first = _headers(msgs[0].get("payload", {}))
+        first = _headers(messages[0].get("payload", {}))
         return normalize_addr(first.get("from", ""))[1] == self.user_email
 
     def fetch_recent(
         self, lookback_hours: int, max_results: int, now: float | None = None
     ) -> list[MailItem]:
+        """List inbox mail from the lookback window and parse each message.
+
+        Messages that disappear between list and get are skipped.
+
+        Args:
+            lookback_hours: Size of the window ending at `now`, in hours.
+            max_results: Maximum number of messages to return.
+            now: Epoch seconds marking the window end. Defaults to the current time.
+
+        Returns:
+            Parsed mails with their history signals filled in.
+        """
         now = time.time() if now is None else now
-        query = f"in:inbox after:{int(now) - lookback_hours * 3600}"  # epoch seconds
-        ids: list[str] = []
+        query = f"in:inbox after:{int(now) - lookback_hours * 3600}"
+        message_ids: list[str] = []
         page_token = None
-        while len(ids) < max_results:
-            resp = self._execute(
+        while len(message_ids) < max_results:
+            response = self._execute(
                 self.service.users()
                 .messages()
                 .list(
                     userId="me",
                     q=query,
-                    maxResults=min(100, max_results - len(ids)),
+                    maxResults=min(100, max_results - len(message_ids)),
                     pageToken=page_token,
                 )
             )
-            ids.extend(m["id"] for m in resp.get("messages", []))
-            page_token = resp.get("nextPageToken")
+            message_ids.extend(message["id"] for message in response.get("messages", []))
+            page_token = response.get("nextPageToken")
             if not page_token:
                 break
         items: list[MailItem] = []
-        for mid in ids[:max_results]:
+        for message_id in message_ids[:max_results]:
             try:
                 raw = self._execute(
-                    self.service.users().messages().get(userId="me", id=mid, format="full")
+                    self.service.users().messages().get(userId="me", id=message_id, format="full")
                 )
                 item = parse_message(raw, self.user_email, self.body_limit)
                 item.signals.thread_started_by_user = self._thread_started_by_user(item.thread_id)
-            except HttpError as e:
-                if e.status_code != 404:
+            except HttpError as error:
+                if error.status_code != 404:
                     raise
-                continue  # deleted between list and get
+                continue
             item.signals.user_has_sent_to_sender = self.has_sent_to(item.from_addr)
             items.append(item)
         return items

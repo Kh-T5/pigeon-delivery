@@ -6,10 +6,12 @@ import re
 import threading
 from email.errors import HeaderParseError
 from email.message import EmailMessage
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest
 
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem
@@ -48,7 +50,15 @@ class GmailActions:
         self._labels: dict[str, str] | None = None
 
     # -- helpers
-    def _execute(self, request):
+    def _execute(self, request: HttpRequest) -> dict[str, Any]:
+        """Run one Gmail request while holding the shared lock.
+
+        Args:
+            request: Unexecuted googleapiclient request.
+
+        Returns:
+            The decoded JSON response.
+        """
         with self._lock:
             return request.execute()
 
