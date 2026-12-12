@@ -59,8 +59,20 @@ class RunSummary:
 def fetch_for_run(
     fetcher: GmailFetcher, store: Store, settings: Settings, now: datetime | None = None
 ) -> list[MailItem]:
-    """Until a live run has finished ok, backfill a month; afterwards look back
-    `lookback_hours`, or further to cover the gap since the last ok live run (max a month)."""
+    """Fetch the mails for one run.
+
+    Until a live run has finished ok, backfill a month; afterwards look back
+    `lookback_hours`, or further to cover the gap since the last ok live run (max a month).
+
+    Args:
+        fetcher: Gmail fetcher used to list and parse the mails.
+        store: Persistence layer holding the run history.
+        settings: Runtime settings providing the look-back and caps.
+        now: Current time, defaulting to the UTC clock. Injected by tests.
+
+    Returns:
+        The fetched mails.
+    """
     if not store.has_live_run():
         return fetcher.fetch_recent(
             lookback_hours=BACKFILL_HOURS, max_results=settings.backfill_max
