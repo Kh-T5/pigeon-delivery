@@ -496,7 +496,7 @@ def _execute_run(
             store.save_decision(run_id, decision)
             summary.processed += 1
             attempted.add(decision.mail_id)
-            applied: bool = _apply(
+            applied: bool = _apply_guarded(
                 by_id[decision.mail_id], decision, settings, store, active, summary, dry_run
             )
             if live and applied:
@@ -514,7 +514,7 @@ def _execute_run(
         for mail, decision in store.list_unapplied_decisions():
             if mail.id in attempted:
                 continue
-            if _apply(mail, decision, settings, store, active, summary, dry_run=False):
+            if _apply_guarded(mail, decision, settings, store, active, summary, dry_run=False):
                 store.mark_applied(mail.id)
 
     if stop_message is not None:
@@ -564,6 +564,48 @@ def _prepare_providers(providers: ProviderSet | None, summary: RunSummary) -> Pr
             continue
         active[account_id] = provider
     return active
+
+
+def _apply_guarded(
+    mail: MailItem,
+    decision: Decision,
+    settings: Settings,
+    store: Store,
+    providers: ProviderSet | None,
+    summary: RunSummary,
+    dry_run: bool,
+) -> bool:
+    """Apply one decision without letting a provider exception stop the run.
+
+    Providers must not raise from their mutating methods, but one that does must not block
+    the other accounts. An unexpected exception is logged, recorded as a `failed` `apply`
+    action, and noted as the account's problem in `summary.accounts` (unless the account
+    already reports an earlier problem). The decision then stays unapplied so a later live
+    run replays it. `SwarmAccountError` is never caught here.
+
+    Args:
+        mail: The mail the decision is about.
+        decision: The decision produced by the swarm.
+        settings: Runtime settings (ad threshold for the unsubscribe gate).
+        store: Persistence layer for approvals and the action log.
+        providers: Active providers by account id, or None when nothing may touch a mailbox.
+        summary: Run summary whose counters and account report are updated in place.
+        dry_run: When true, planned actions are logged instead of performed.
+
+    Returns:
+        True when the decision was applied (or planned), False when it must stay unapplied.
+    """
+    try:
+        return _apply(mail, decision, settings, store, providers, summary, dry_run)
+    except SwarmAccountError:
+        raise
+    except Exception as error:
+        description: str = describe_error(error)
+        log.exception("apply failed for %s", mail.id)
+        store.log_action(mail.id, "apply", "failed", description[:300])
+        if summary.accounts.get(mail.account_id, "ok") == "ok":
+            summary.accounts[mail.account_id] = f"apply failed: {description}"
+        return False
 
 
 def _apply(

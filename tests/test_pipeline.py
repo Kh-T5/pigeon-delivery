@@ -1005,46 +1005,6 @@ def test_undecided_mails_retried_next_run(store: Store) -> None:
     assert summary.processed == 2 and store.is_decided("work:m01")
 
 
-def test_crash_marks_run_failed(store: Store) -> None:
-    """A provider that raises while applying fails the run and the error is recorded.
-
-    Args:
-        store: The store fixture.
-
-    Returns:
-        None.
-    """
-
-    def explode(mail: MailItem) -> None:
-        """Raise on every label call.
-
-        Args:
-            mail: The mail being labelled.
-
-        Returns:
-            None.
-
-        Raises:
-            RuntimeError: Always.
-        """
-        raise RuntimeError("labels exploded")
-
-    fleet: Fleet = Fleet(store)
-    fleet["work"].label_hook = explode
-    with pytest.raises(RuntimeError):
-        run_pipeline(
-            settings=Settings(),
-            fetch=load_fetch(),
-            swarm=FakeSwarm(),
-            store=store,
-            providers=fleet,
-            dry_run=False,
-        )
-    run: RunRecord | None = store.latest_run()
-    assert run.status == "failed" and run.finished_at is not None
-    assert "labels exploded" in run.digest
-
-
 def test_double_approve_runs_action_once(store: Store) -> None:
     """Double approve runs action once.
 
@@ -1598,3 +1558,61 @@ def test_reject_never_looks_up_provider(store: Store) -> None:
         pytest.fail("provider lookup on rejection")
 
     assert resolve_approval(store, forbidden, approval_id, False).status == "rejected"
+
+
+def test_provider_exception_does_not_block_other_accounts(store: Store) -> None:
+    """A provider that raises leaves its decision unapplied, flags the account, and goes on.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+
+    def explode(mail: MailItem) -> None:
+        """Raise like a provider that breaks its contract.
+
+        Args:
+            mail: The mail being labelled.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError("connection reset")
+
+    fleet: Fleet = Fleet(store)
+    fleet["home"].label_hook = explode
+    summary: RunSummary = run_pipeline(
+        settings=Settings(),
+        fetch=load_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=fleet,
+        dry_run=False,
+    )
+    assert summary.status == "partial"
+    assert summary.accounts["work"] == "ok"
+    assert "OSError: connection reset" in summary.accounts["home"]
+    assert "Accounts with problems: home" in summary.digest
+    assert ("label", "work:m01") in fleet["work"].calls
+    unapplied: set[str] = {mail.id for mail, _ in store.list_unapplied_decisions()}
+    assert unapplied == {mail.id for mail in load_mails() if mail.account_id == "home"}
+    assert any(
+        action.mail_id.startswith("home:")
+        and action.action == "apply"
+        and action.status == "failed"
+        and action.detail.startswith("OSError: connection reset")
+        for action in store.list_actions()
+    )
+    healthy_fleet: Fleet = Fleet(store)
+    run_pipeline(
+        settings=Settings(),
+        fetch=empty_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=healthy_fleet,
+        dry_run=False,
+    )
+    assert store.list_unapplied_decisions() == []
+    assert ("label", "home:m09") in healthy_fleet["home"].calls
