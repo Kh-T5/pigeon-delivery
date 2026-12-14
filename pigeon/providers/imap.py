@@ -19,7 +19,7 @@ from datetime import UTC, date, datetime, timedelta
 from email.errors import HeaderParseError
 from email.message import EmailMessage, Message, MIMEPart
 from email.utils import getaddresses, make_msgid, parsedate_to_datetime
-from typing import Any, Literal, TypeVar
+from typing import Literal
 
 import httpx
 
@@ -35,7 +35,6 @@ from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem, Signals, UnsubscribeInfo, make_mail_id
 
 type FolderRole = Literal["sent", "trash", "drafts", "archive"]
-ResultType: TypeVar = TypeVar("ResultType")
 
 _SAFE_ADDRESS_PATTERN: re.Pattern[str] = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
 _FLAGS_PATTERN: re.Pattern[bytes] = re.compile(rb"FLAGS \(([^)]*)\)")
@@ -220,7 +219,7 @@ class ImapProvider:
         self._folders: dict[str, str | None] = {}
         self._custom_keywords: bool = False
 
-    def _run(self, operation: Callable[[imaplib.IMAP4], ResultType]) -> ResultType:
+    def _run[ResultType](self, operation: Callable[[imaplib.IMAP4], ResultType]) -> ResultType:
         """Run an operation on the shared connection, reconnecting once on failure.
 
         Args:
@@ -279,7 +278,7 @@ class ImapProvider:
             )
             if match is None:
                 continue
-            attributes: set[str | Any] = {attribute.lower() for attribute in match.group(1).split()}
+            attributes: set[str] = {attribute.lower() for attribute in match.group(1).split()}
             if wanted in attributes:
                 return _unquote_folder(match.group(2))
         return None
@@ -313,7 +312,7 @@ class ImapProvider:
         """
         connection.select("INBOX", readonly=True)
         _, validity_values = connection.response("UIDVALIDITY")
-        uidvalidity: Any | str = (
+        uidvalidity: str = (
             validity_values[0].decode() if validity_values and validity_values[0] else "0"
         )
         _, search_data = connection.uid("SEARCH", None, "SINCE", imap_date(cutoff.date()))
@@ -340,9 +339,7 @@ class ImapProvider:
         for part in fetch_data:
             if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], bytes):
                 flag_match: re.Match[bytes] | None = _FLAGS_PATTERN.search(part[0])
-                flags: list[str] | Any | list[str | Any] = (
-                    flag_match.group(1).decode().split() if flag_match else []
-                )
+                flags: list[str] = flag_match.group(1).decode().split() if flag_match else []
                 return self._build_mail(part[1], native_id, flags)
         return None
 
@@ -421,7 +418,7 @@ class ImapProvider:
             content: str = part.get_content()
         except (LookupError, ValueError):
             return ""
-        text: str | Any = html_to_text(content) if part.get_content_subtype() == "html" else content
+        text: str = html_to_text(content) if part.get_content_subtype() == "html" else content
         return text[: self.body_limit]
 
     def has_sent_to(self, address: str) -> bool:
@@ -650,7 +647,11 @@ class ImapProvider:
         Returns:
             True on success, False on failure.
         """
-        folder: str | None = self.resolve_folder("trash")
+        try:
+            folder: str | None = self.resolve_folder("trash")
+        except (imaplib.IMAP4.error, OSError) as error:
+            self.store.log_action(mail.id, "trash", "failed", str(error))
+            return False
         return self._mutate(
             mail,
             "trash",
@@ -666,7 +667,11 @@ class ImapProvider:
         Returns:
             True on success, False when skipped or failed.
         """
-        folder: str | None = self.resolve_folder("archive")
+        try:
+            folder: str | None = self.resolve_folder("archive")
+        except (imaplib.IMAP4.error, OSError) as error:
+            self.store.log_action(mail.id, "archive", "failed", str(error))
+            return False
         if folder is None:
             self.store.log_action(mail.id, "archive", "skipped", "no archive folder")
             return False
@@ -739,7 +744,11 @@ class ImapProvider:
         Returns:
             The Message-ID of the draft, or None on failure.
         """
-        folder: str | None = self.resolve_folder("drafts")
+        try:
+            folder: str | None = self.resolve_folder("drafts")
+        except (imaplib.IMAP4.error, OSError) as error:
+            self.store.log_action(reply_to.id, "create_draft", "failed", str(error))
+            return None
         if folder is None:
             self.store.log_action(reply_to.id, "create_draft", "failed", "no drafts folder")
             return None

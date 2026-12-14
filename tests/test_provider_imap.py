@@ -70,6 +70,7 @@ class FakeImap:
         stores: Recorded STORE calls as (uid, mode, flags).
         moves: Recorded MOVE calls as (uid, folder).
         appends: Recorded APPEND calls as (mailbox, flags, raw message).
+        list_error: Exception raised by LIST when set.
     """
 
     def __init__(self) -> None:
@@ -93,6 +94,7 @@ class FakeImap:
         self.stores: list[tuple[str, str, str]] = []
         self.moves: list[tuple[str, str]] = []
         self.appends: list[tuple[str, str, bytes]] = []
+        self.list_error: Exception | None = None
 
     def select(self, mailbox: str, readonly: bool = False) -> tuple[str, list[bytes]]:
         """Record a select call.
@@ -155,7 +157,12 @@ class FakeImap:
 
         Returns:
             The OK response with the lines.
+
+        Raises:
+            Exception: The configured list_error, when set.
         """
+        if self.list_error is not None:
+            raise self.list_error
         return ("OK", self.list_lines)
 
     def uid(self, command: str, *arguments: str | None) -> tuple[str, list]:
@@ -883,3 +890,62 @@ def test_smtp_failure_logs_failed_and_returns_false(tmp_path: Path) -> None:
     assert fake.moves == []
     assert store.was_unsubscribed("home", "bob@example.com") is False
     assert store.list_actions()[0].status == "failed"
+
+
+def test_trash_folder_resolution_error_is_logged_not_raised(tmp_path: Path) -> None:
+    """A LIST failure during trash, with prepare never called, is a logged failure.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake: FakeImap = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail: MailItem = build_inbox_mail(provider)
+    fake.list_error = imaplib.IMAP4.error("list refused")
+    assert provider.trash(mail) is False
+    assert fake.moves == []
+    assert [(action.action, action.status) for action in store.list_actions()] == [
+        ("trash", "failed")
+    ]
+
+
+def test_create_draft_folder_resolution_error_is_logged_not_raised(tmp_path: Path) -> None:
+    """A LIST network failure during create_draft logs a failure and returns None.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake: FakeImap = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail: MailItem = build_inbox_mail(provider)
+    fake.list_error = OSError("connection reset")
+    assert provider.create_draft(mail, "Thanks!") is None
+    assert fake.appends == []
+    assert [(action.action, action.status) for action in store.list_actions()] == [
+        ("create_draft", "failed")
+    ]
+
+
+def test_unsubscribe_archive_folder_resolution_error_keeps_unsubscribe(tmp_path: Path) -> None:
+    """A LIST failure in the archive step logs it failed and still returns True.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake: FakeImap = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake, smtp=FakeSmtp())
+    mail: MailItem = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    fake.list_error = imaplib.IMAP4.abort("connection dropped")
+    assert provider.unsubscribe(mail) is True
+    assert store.was_unsubscribed("home", "bob@example.com") is True
+    statuses: dict[str, str] = {action.action: action.status for action in store.list_actions()}
+    assert statuses == {"unsubscribe": "ok", "archive": "failed"}
