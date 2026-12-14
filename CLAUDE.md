@@ -70,7 +70,8 @@ Important architecture decisions are logged as ADRs. They explain *why* the code
 
 ## Git
 
-- Work on branches, never commit directly to `main`. Branch names follow the type: `feat/...`, `fix/...`, `chore/...`, `docs/...`.
+- **Never commit on `main`.** No commit is ever made on `main`, not even a one-line docs fix. Every contribution, by a person or an agent, is made on its own branch and lands on `main` only through a pull request.
+- Branch names follow the type: `feat/...`, `fix/...`, `chore/...`, `docs/...`.
 - **Atomic commits**: one logical change per commit. Refactors (including rule-compliance rewrites) never share a commit with behavior changes.
 - **Conventional Commits**: `type(scope): summary`, written in the imperative and in lowercase.
   - Types: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `perf`, `build`, `ci`.
