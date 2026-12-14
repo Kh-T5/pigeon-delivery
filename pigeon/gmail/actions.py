@@ -9,8 +9,10 @@ from email.message import EmailMessage
 from typing import Any
 
 import httpx
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
+from httplib2 import HttpLib2Error
 
 from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
 from pigeon.providers.message import build_reply_message
@@ -22,6 +24,13 @@ log = logging.getLogger(__name__)
 
 LABEL_IMPORTANT = "Pigeon/Important"
 LABEL_UNSUBSCRIBED = "Pigeon/Unsubscribed"
+
+GMAIL_FAILURES: tuple[type[Exception], ...] = (HttpError, HttpLib2Error, OSError, RefreshError)
+"""Provider and network errors a mutating method logs as `failed` instead of raising.
+
+They cover Gmail refusals, httplib2 and socket failures (OSError includes timeouts)
+and a token revoked mid-run. They surface only after the retries of ADR 0001.
+"""
 
 
 def category_label(category: Category) -> str:
@@ -165,12 +174,12 @@ class GmailActions:
             mail: Mail to flag.
 
         Returns:
-            True on success, False when Gmail refused the request.
+            True on success, False when the request failed.
         """
         try:
             ids: dict[str, str] = self.ensure_labels()
             self._modify(mail.native_id, [ids[LABEL_IMPORTANT], "STARRED"])
-        except HttpError as error:
+        except GMAIL_FAILURES as error:
             self._fail(mail.id, "flag_important", error)
             return False
         self.store.log_action(mail.id, "flag_important", "ok")
@@ -184,12 +193,12 @@ class GmailActions:
             category: Category whose label is added.
 
         Returns:
-            True on success, False when Gmail refused the request.
+            True on success, False when the request failed.
         """
         try:
             ids: dict[str, str] = self.ensure_labels()
             self._modify(mail.native_id, [ids[category_label(category)]])
-        except HttpError as error:
+        except GMAIL_FAILURES as error:
             self._fail(mail.id, "label_category", error)
             return False
         self.store.log_action(mail.id, "label_category", "ok", str(category))
@@ -217,7 +226,7 @@ class GmailActions:
                 allow_get,
                 from_address=None,
             )
-        except (HttpError, httpx.HTTPError, ValueError, HeaderParseError) as error:
+        except (*GMAIL_FAILURES, httpx.HTTPError, ValueError, HeaderParseError) as error:
             self._fail(mail.id, "unsubscribe", error)
             return False
         if outcome.method is None:
@@ -230,7 +239,7 @@ class GmailActions:
         try:
             ids: dict[str, str] = self.ensure_labels()
             self._modify(mail.native_id, [ids[LABEL_UNSUBSCRIBED]], ["INBOX"])
-        except HttpError as error:
+        except GMAIL_FAILURES as error:
             self._fail(mail.id, "archive", error)
         else:
             self.store.log_action(mail.id, "archive", "ok")
@@ -256,11 +265,11 @@ class GmailActions:
             mail: Mail to trash.
 
         Returns:
-            True on success, False when Gmail refused the request.
+            True on success, False when the request failed.
         """
         try:
             self._execute(self.service.users().messages().trash(userId="me", id=mail.native_id))
-        except HttpError as error:
+        except GMAIL_FAILURES as error:
             self._fail(mail.id, "trash", error)
             return False
         self.store.log_action(mail.id, "trash", "ok")
@@ -278,7 +287,7 @@ class GmailActions:
             thread_id: Gmail thread to attach the draft to, or None to start none.
 
         Returns:
-            The Gmail draft id, or None when Gmail refused the request.
+            The Gmail draft id, or None when the request failed.
         """
         message: EmailMessage = build_reply_message(reply_to, body, from_address)
         draft_message: dict[str, str] = {"raw": _raw(message)}
@@ -288,7 +297,7 @@ class GmailActions:
             draft: dict[str, Any] = self._execute(
                 self.service.users().drafts().create(userId="me", body={"message": draft_message})
             )
-        except HttpError as error:
+        except GMAIL_FAILURES as error:
             self._fail(reply_to.id, "create_draft", error)
             return None
         self.store.log_action(reply_to.id, "create_draft", "ok", draft["id"])

@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from pigeon.gmail.actions import GmailActions
@@ -57,6 +58,8 @@ class FakeGmail:
     def _call(self, name, kw, result=None):
         def run():
             self.calls.append((name, kw))
+            if isinstance(self.fail.get(name), Exception):
+                raise self.fail[name]
             if name in self.fail:
                 raise HttpError(
                     resp=types.SimpleNamespace(status=self.fail[name], reason="Err"), content=b""
@@ -343,6 +346,71 @@ def test_create_draft_no_double_re_and_failure(store: Store) -> None:
     assert last_action(store).status == "failed"
 
 
+_NON_HTTP_FAILURES: list[Exception] = [
+    OSError("connection reset"),
+    TimeoutError("timed out"),
+    RefreshError("token revoked"),
+]
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_label_category_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token is logged as failed, not raised.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"messages.modify": error})
+    assert make_actions(store, service).label_category(make_mail(), Category.ad) is False
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("label_category", "failed")
+    assert type(error).__name__ in record.detail
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_trash_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token on trash is logged as failed.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"messages.trash": error})
+    assert make_actions(store, service).trash(make_mail()) is False
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("trash", "failed")
+    assert type(error).__name__ in record.detail
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_create_draft_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token on draft creation is logged as failed.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"drafts.create": error})
+    assert make_actions(store, service).create_draft(make_mail(), "b", "me@x.com", None) is None
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("create_draft", "failed")
+    assert type(error).__name__ in record.detail
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_flag_important_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token on flagging is logged as failed.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"labels.list": error})
+    assert make_actions(store, service).flag_important(make_mail()) is False
+    assert last_action(store).status == "failed"
+
+
 @pytest.mark.parametrize(
     "mailto",
     [
@@ -414,7 +482,6 @@ def test_gmail_calls_serialized(store: Store) -> None:
     """
     import threading
     from concurrent.futures import ThreadPoolExecutor
-
 
     service: OverlapGmail = OverlapGmail()
     lock: RLock = threading.RLock()
