@@ -78,8 +78,18 @@ Then re-run the tests yourself. The audit replaces the review round that rule vi
 
 ## Step 6 — Commit, push, open the PR
 
+Stage **only the files in scope of this task**. Never use `git add -A`, `git add .`, `git commit -a` or `git add -f`.
+
+1. **Scope list**: the union of every task's `owns` list from the wave plan (Step 3), plus the shared files you edited yourself. Nothing else.
+2. **Compare** it with `git -C <worktree> status --porcelain --untracked-files=all`. For every changed or untracked path that is not on the scope list:
+   - if it is clearly a required part of the task (a worker had to create a fixture or touch a file the plan missed), add it to the scope list and name it in the PR body;
+   - otherwise (stray output, caches, scratch files, local config, anything that looks like a secret or credential) leave it unstaged and list it in your report to the user. Do not delete it.
+3. **Stage by explicit path** and check the result:
+
 ```bash
-git -C <worktree> add -A && git -C <worktree> commit -m "<summary>"
+git -C <worktree> add -- <path1> <path2> ...
+git -C <worktree> diff --cached --name-only   # must equal the scope list exactly
+git -C <worktree> commit -m "<summary>"
 git -C <worktree> push -u origin <branch>
 gh pr create --base main --head <branch> --title "<title>" --body "<what, why, how verified>"
 ```
@@ -121,4 +131,5 @@ Report to the user: PR link, waves and which model ran each task, test result, r
 | "The workers checked the rules, skip the audit" | Workers on every model missed test-file rules in testing. Run the audit. |
 | "My tests pass, so it's validated" | Validated means the fresh reviewer said APPROVE. |
 | "I'll give the reviewer my summary to save it time" | A primed reviewer is not independent. Paths only. |
+| "`git add -A` is quicker, the worktree only has my changes" | Workers and tools leave stray files. Stage the scope list by explicit path and check `git diff --cached --name-only` (Step 6). |
 | "Two workers can both add their export to `__init__.py`" | Shared files have one owner: you, or a last-wave task. |
