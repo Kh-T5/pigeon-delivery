@@ -16,7 +16,7 @@ from pigeon.config import Settings
 from pigeon.policy import UnsubAction, evaluate_unsubscribe
 from pigeon.providers.base import MailProvider, ProviderSet
 from pigeon.store import Approval, Store
-from pigeon.swarm.run import BatchRunner, SwarmAccountError
+from pigeon.swarm.run import BatchRunner, ParsedBatch, SwarmAccountError
 from pigeon.swarm.schema import Decision, MailItem
 
 log = logging.getLogger(__name__)
@@ -463,7 +463,7 @@ def _execute_run(
         log.info("batch %d/%d started (%d mails)", index, total_batches, len(batch))
         started: float = time.monotonic()
         try:
-            parsed = swarm.run_batch(batch)
+            parsed: ParsedBatch = swarm.run_batch(batch)
         except SwarmAccountError as error:
             log.error("batch %d/%d stopped the run: %s", index, total_batches, error)
             stop_message = str(error)

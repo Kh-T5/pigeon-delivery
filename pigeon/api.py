@@ -31,7 +31,7 @@ from pigeon.pipeline import (
 from pigeon.providers.base import MailProvider, ProviderSet
 from pigeon.providers.factory import build_provider
 from pigeon.reply import save_draft
-from pigeon.store import ActionRecord, Approval, Store
+from pigeon.store import ActionRecord, Approval, RunRecord, Store
 from pigeon.swarm.schema import (
     Category,
     Decision,
@@ -296,7 +296,7 @@ def create_app(deps: Deps) -> FastAPI:
         Raises:
             HTTPException: 404 when no run has finished yet.
         """
-        run = store.latest_finished_run()
+        run: RunRecord | None = store.latest_finished_run()
         if run is None:
             raise HTTPException(404, "no run yet")
         since: datetime = deps.now() - timedelta(hours=max(deps.settings.lookback_hours, 24))

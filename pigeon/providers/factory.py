@@ -5,6 +5,7 @@ from __future__ import annotations
 import imaplib
 import smtplib
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -49,7 +50,7 @@ def build_provider(
         AuthRequired: When the account has no stored token or password.
     """
     if account.provider == "gmail":
-        service = get_service(
+        service: Any = get_service(
             settings.credentials_path, gmail_token_path(settings, account.id), account.id
         )
         return GmailProvider(account, service, store, http, settings.body_limit)

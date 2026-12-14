@@ -11,6 +11,7 @@ from pigeon.accounts import secrets
 from pigeon.accounts.model import Account, ImapSettings
 from pigeon.config import Settings
 from pigeon.providers import factory
+from pigeon.providers.base import MailProvider
 from pigeon.providers.gmail import GmailProvider
 from pigeon.providers.imap import ImapProvider
 from pigeon.store import Store
@@ -75,7 +76,7 @@ def test_gmail_token_path_is_per_account(tmp_path: Path) -> None:
     Args:
         tmp_path: Pytest temporary directory.
     """
-    settings = Settings(tokens_dir=tmp_path / "tokens")
+    settings: Settings = Settings(tokens_dir=tmp_path / "tokens")
     assert factory.gmail_token_path(settings, "work") == tmp_path / "tokens" / "work.json"
 
 
@@ -106,8 +107,8 @@ def test_build_providers_collects_auth_errors(
         return object()
 
     monkeypatch.setattr(factory, "get_service", fake_service)
-    settings = Settings(tokens_dir=tmp_path / "tokens")
-    store = Store(tmp_path / "pigeon.db")
+    settings: Settings = Settings(tokens_dir=tmp_path / "tokens")
+    store: Store = Store(tmp_path / "pigeon.db")
     providers, errors = factory.build_providers(
         [make_gmail(), make_imap()], settings, store, httpx.Client()
     )
@@ -127,7 +128,7 @@ def test_build_provider_imap_uses_stored_password(
         keyring_entries: Fake keyring holding the password.
     """
     keyring_entries["home"] = "secret"
-    provider = factory.build_provider(
+    provider: MailProvider = factory.build_provider(
         make_imap(), Settings(), Store(tmp_path / "pigeon.db"), httpx.Client()
     )
     assert isinstance(provider, ImapProvider)

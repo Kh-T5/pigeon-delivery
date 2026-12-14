@@ -13,7 +13,7 @@ from googleapiclient.http import HttpRequest
 
 from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
 from pigeon.providers.message import build_reply_message
-from pigeon.providers.unsubscribe import run_unsubscribe
+from pigeon.providers.unsubscribe import UnsubscribeOutcome, run_unsubscribe
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem
 
@@ -38,6 +38,8 @@ def _describe(e: Exception) -> str:
 
 
 class GmailActions:
+    """Gmail side effects: labels, stars, trash, unsubscribe and drafts, all logged in the store."""
+
     def __init__(self, service, store: Store, http: httpx.Client, lock=None):
         self.service = service
         self.store = store
@@ -99,7 +101,7 @@ class GmailActions:
             True on success, False when Gmail refused the request.
         """
         try:
-            ids = self.ensure_labels()
+            ids: dict[str, str] = self.ensure_labels()
             self._modify(mail.native_id, [ids[LABEL_IMPORTANT], "STARRED"])
         except HttpError as error:
             self._fail(mail.id, "flag_important", error)
@@ -118,7 +120,7 @@ class GmailActions:
             True on success, False when Gmail refused the request.
         """
         try:
-            ids = self.ensure_labels()
+            ids: dict[str, str] = self.ensure_labels()
             self._modify(mail.native_id, [ids[category_label(category)]])
         except HttpError as error:
             self._fail(mail.id, "label_category", error)
@@ -141,15 +143,15 @@ class GmailActions:
             or failed.
         """
         try:
-            outcome = run_unsubscribe(
+            outcome: UnsubscribeOutcome = run_unsubscribe(
                 mail.list_unsubscribe,
                 self.http,
                 self._send_message,
                 allow_get,
                 from_address=None,
             )
-        except (HttpError, httpx.HTTPError, ValueError, HeaderParseError) as e:
-            self._fail(mail.id, "unsubscribe", e)
+        except (HttpError, httpx.HTTPError, ValueError, HeaderParseError) as error:
+            self._fail(mail.id, "unsubscribe", error)
             return False
         if outcome.method is None:
             log.warning("unsubscribe skipped for %s: %s", mail.id, outcome.skip_reason)
@@ -159,10 +161,10 @@ class GmailActions:
         self.store.mark_unsubscribed(mail.account_id, mail.from_addr)
         self.store.log_action(mail.id, "unsubscribe", "ok", outcome.method)
         try:
-            ids = self.ensure_labels()
+            ids: dict[str, str] = self.ensure_labels()
             self._modify(mail.native_id, [ids[LABEL_UNSUBSCRIBED]], ["INBOX"])
-        except HttpError as e:
-            self._fail(mail.id, "archive", e)
+        except HttpError as error:
+            self._fail(mail.id, "archive", error)
         else:
             self.store.log_action(mail.id, "archive", "ok")
         return True
@@ -212,12 +214,12 @@ class GmailActions:
         Returns:
             The Gmail draft id, or None when Gmail refused the request.
         """
-        message = build_reply_message(reply_to, body, from_address)
+        message: EmailMessage = build_reply_message(reply_to, body, from_address)
         draft_message: dict[str, str] = {"raw": _raw(message)}
         if thread_id is not None:
             draft_message["threadId"] = thread_id
         try:
-            draft = self._execute(
+            draft: dict[str, Any] = self._execute(
                 self.service.users().drafts().create(userId="me", body={"message": draft_message})
             )
         except HttpError as error:

@@ -6,12 +6,13 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
 from pigeon.accounts.model import Account
 
-REGISTRY_VERSION = 1
+REGISTRY_VERSION: int = 1
 
 
 class AccountRegistryError(ValueError):
@@ -41,7 +42,7 @@ class AccountRegistry:
         if not self.path.exists():
             return []
         try:
-            document = json.loads(self.path.read_text(encoding="utf-8"))
+            document: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
             return [Account.model_validate(entry) for entry in document["accounts"]]
         except (json.JSONDecodeError, KeyError, TypeError, ValidationError) as error:
             raise AccountRegistryError(f"invalid registry file {self.path}: {error}") from error
@@ -69,7 +70,7 @@ class AccountRegistry:
         Raises:
             AccountRegistryError: On a duplicate id or a duplicate (provider, address).
         """
-        accounts = self.load()
+        accounts: list[Account] = self.load()
         for existing in accounts:
             if existing.id == account.id:
                 raise AccountRegistryError(f"duplicate account id: {account.id}")
@@ -91,7 +92,7 @@ class AccountRegistry:
         Raises:
             KeyError: When the identifier is unknown.
         """
-        accounts = self.load()
+        accounts: list[Account] = self.load()
         for account in accounts:
             if account.id == account_id:
                 self._write([other for other in accounts if other.id != account_id])
@@ -104,7 +105,7 @@ class AccountRegistry:
         Args:
             accounts: Full list of accounts to persist.
         """
-        document = {
+        document: dict[str, object] = {
             "version": REGISTRY_VERSION,
             "accounts": [account.model_dump(mode="json") for account in accounts],
         }

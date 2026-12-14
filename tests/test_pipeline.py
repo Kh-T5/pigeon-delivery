@@ -1,10 +1,13 @@
+"""Tests for the fetch, decide, apply and approvals pipeline."""
+
 import json
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,7 +23,7 @@ from pigeon.pipeline import (
     run_pipeline,
 )
 from pigeon.providers.base import MailProvider
-from pigeon.store import Store
+from pigeon.store import Approval, RunRecord, Store
 from pigeon.swarm.run import ParsedBatch, SwarmAccountError
 from pigeon.swarm.schema import Category, Decision, MailItem
 
@@ -34,16 +37,16 @@ def load_mails() -> list[MailItem]:
     Returns:
         The mails.
     """
-    return [MailItem.model_validate(x) for x in json.loads(FIXTURE.read_text())]
+    return [MailItem.model_validate(raw_mail) for raw_mail in json.loads(FIXTURE.read_text())]
 
 
-def dec(
+def make_decision(
     mail_id: str,
     category: Category,
     priority: int = 10,
     flag: bool = False,
-    ad: float = 0.0,
-    ver: float | None = None,
+    ad_confidence: float = 0.0,
+    verifier_confidence: float | None = None,
     delete: str | None = None,
 ) -> Decision:
     """Build a decision with the given category and flags.
@@ -53,8 +56,8 @@ def dec(
         category: Decision category.
         priority: Decision priority.
         flag: Whether the decision flags the mail.
-        ad: Triage ad confidence.
-        ver: Verifier ad confidence.
+        ad_confidence: Triage ad confidence.
+        verifier_confidence: Verifier ad confidence.
         delete: Delete reason, or None.
 
     Returns:
@@ -68,26 +71,34 @@ def dec(
         needs_reply=flag,
         priority_reason="r",
         summary="s",
-        triage_ad_confidence=ad,
-        verifier_ad_confidence=ver,
+        triage_ad_confidence=ad_confidence,
+        verifier_ad_confidence=verifier_confidence,
         delete_candidate=delete is not None,
         delete_reason=delete,
     )
 
 
 CANNED = {
-    "work:m01": dec("work:m01", Category.work, 90, True),
-    "work:m02": dec("work:m02", Category.work, 85, True),
-    "work:m03": dec("work:m03", Category.personal, 60),
-    "work:m04": dec("work:m04", Category.transactional),
-    "work:m05": dec("work:m05", Category.transactional),
-    "work:m06": dec("work:m06", Category.notification, delete="stale build notification"),
-    "home:m07": dec("home:m07", Category.notification),
-    "home:m08": dec("home:m08", Category.newsletter, ad=0.1),
-    "home:m09": dec("home:m09", Category.ad, ad=0.97, ver=0.95),
-    "home:m10": dec("home:m10", Category.ad, ad=0.97, ver=0.95),
-    "home:m11": dec("home:m11", Category.ad, ad=0.97, ver=0.95),
-    "home:m12": dec("home:m12", Category.ad, ad=0.97, ver=0.95),
+    "work:m01": make_decision("work:m01", Category.work, 90, True),
+    "work:m02": make_decision("work:m02", Category.work, 85, True),
+    "work:m03": make_decision("work:m03", Category.personal, 60),
+    "work:m04": make_decision("work:m04", Category.transactional),
+    "work:m05": make_decision("work:m05", Category.transactional),
+    "work:m06": make_decision("work:m06", Category.notification, delete="stale build notification"),
+    "home:m07": make_decision("home:m07", Category.notification),
+    "home:m08": make_decision("home:m08", Category.newsletter, ad_confidence=0.1),
+    "home:m09": make_decision(
+        "home:m09", Category.ad, ad_confidence=0.97, verifier_confidence=0.95
+    ),
+    "home:m10": make_decision(
+        "home:m10", Category.ad, ad_confidence=0.97, verifier_confidence=0.95
+    ),
+    "home:m11": make_decision(
+        "home:m11", Category.ad, ad_confidence=0.97, verifier_confidence=0.95
+    ),
+    "home:m12": make_decision(
+        "home:m12", Category.ad, ad_confidence=0.97, verifier_confidence=0.95
+    ),
 }
 
 
@@ -123,17 +134,21 @@ class FakeSwarm:
 
         Returns:
             The parsed batch.
+
+        Raises:
+            RuntimeError: On the call configured through `fail_on_call`.
+            SwarmAccountError: On the call configured through `account_error_on_call`.
         """
-        self.calls.append([m.id for m in mails])
+        self.calls.append([mail.id for mail in mails])
         if self.fail_on_call == len(self.calls):
             raise RuntimeError("boom")
         if self.account_error_on_call == len(self.calls):
             raise SwarmAccountError("Your credit balance is too low")
-        ds = [CANNED[m.id] for m in mails if m.id not in self.skip]
+        decisions: list[Decision] = [CANNED[mail.id] for mail in mails if mail.id not in self.skip]
         return ParsedBatch(
-            decisions=ds,
+            decisions=decisions,
             digest=f"digest{len(self.calls)}",
-            undecided={m.id for m in mails} & self.skip,
+            undecided={mail.id for mail in mails} & self.skip,
         )
 
 
@@ -396,7 +411,7 @@ def kinds(store: Store) -> list[tuple[str, str]]:
     Returns:
         The pairs.
     """
-    return sorted((a.mail_id, a.kind) for a in store.list_approvals())
+    return sorted((approval.mail_id, approval.kind) for approval in store.list_approvals())
 
 
 def test_dry_run_leaves_real_store_untouched(store: Store, tmp_path: Path) -> None:
@@ -409,8 +424,8 @@ def test_dry_run_leaves_real_store_untouched(store: Store, tmp_path: Path) -> No
     Returns:
         None.
     """
-    actions = Fleet(store)
-    s = run_pipeline(
+    actions: Fleet = Fleet(store)
+    summary: RunSummary = run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),
         swarm=FakeSwarm(),
@@ -419,24 +434,28 @@ def test_dry_run_leaves_real_store_untouched(store: Store, tmp_path: Path) -> No
         dry_run=True,
     )
     assert actions.calls == []
-    assert s.processed == 12 and s.flagged == 2 and s.auto_unsubscribed == 0
-    assert s.digest == "digest1"
+    assert summary.processed == 12 and summary.flagged == 2 and summary.auto_unsubscribed == 0
+    assert summary.digest == "digest1"
     assert not store.has_any_mail()
     assert store.latest_run() is None
     assert store.list_approvals() == []
     assert store.list_actions() == []
     assert not store.is_decided("work:m01")
-    dry_path = Path(s.dry_run_store)
+    dry_path: Path = Path(summary.dry_run_store)
     assert dry_path.is_file() and dry_path.parent == tmp_path / "dry_runs"
-    dry = Store(dry_path)
-    assert kinds(dry) == [
+    dry_summary: Store = Store(dry_path)
+    assert kinds(dry_summary) == [
         ("home:m11", "unsubscribe"),
         ("home:m12", "unsubscribe"),
         ("work:m06", "delete"),
     ]
-    planned = [a for a in dry.list_actions() if a.detail == "dry-run: unsubscribe"]
-    assert {a.mail_id for a in planned} == {"home:m09", "home:m10"}
-    assert dry.latest_run().status == "ok"
+    planned: list[Any] = [
+        approval
+        for approval in dry_summary.list_actions()
+        if approval.detail == "dry-run: unsubscribe"
+    ]
+    assert {approval.mail_id for approval in planned} == {"home:m09", "home:m10"}
+    assert dry_summary.latest_run().status == "ok"
 
 
 def test_live_run_reports_no_dry_run_store(store: Store, tmp_path: Path) -> None:
@@ -449,7 +468,7 @@ def test_live_run_reports_no_dry_run_store(store: Store, tmp_path: Path) -> None
     Returns:
         None.
     """
-    s = run_pipeline(
+    summary: RunSummary = run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),
         swarm=FakeSwarm(),
@@ -457,7 +476,7 @@ def test_live_run_reports_no_dry_run_store(store: Store, tmp_path: Path) -> None
         providers=Fleet(store),
         dry_run=False,
     )
-    assert s.dry_run_store == ""
+    assert summary.dry_run_store == ""
     assert not (tmp_path / "dry_runs").exists()
 
 
@@ -470,8 +489,8 @@ def test_live_run_flags_and_auto_unsubscribes_only_gated(store: Store) -> None:
     Returns:
         None.
     """
-    actions = Fleet(store)
-    s = run_pipeline(
+    actions: Fleet = Fleet(store)
+    summary: RunSummary = run_pipeline(
         settings=Settings(),
         fetch=load_fetch(),
         swarm=FakeSwarm(),
@@ -480,16 +499,24 @@ def test_live_run_flags_and_auto_unsubscribes_only_gated(store: Store) -> None:
         dry_run=False,
     )
     assert actions.calls[0] == ("prepare", "work")
-    assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["home:m09", "home:m10"]
-    assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["work:m01", "work:m02"]
-    assert sum(c[0] == "label" for c in actions.calls) == 12
-    assert s.auto_unsubscribed == 2 and s.approvals_added == 3
+    assert sorted(call[1] for call in actions.calls if call[0] == "unsub") == [
+        "home:m09",
+        "home:m10",
+    ]
+    assert sorted(call[1] for call in actions.calls if call[0] == "flag") == [
+        "work:m01",
+        "work:m02",
+    ]
+    assert sum(call[0] == "label" for call in actions.calls) == 12
+    assert summary.auto_unsubscribed == 2 and summary.approvals_added == 3
     assert kinds(store) == [
         ("home:m11", "unsubscribe"),
         ("home:m12", "unsubscribe"),
         ("work:m06", "delete"),
     ]
-    reasons = {a.mail_id: a.reasons for a in store.list_approvals()}
+    reasons: dict[Any, Any] = {
+        approval.mail_id: approval.reasons for approval in store.list_approvals()
+    }
     assert "user has written to this sender" in reasons["home:m12"]
     assert reasons["work:m06"] == ["stale build notification"]
 
@@ -503,8 +530,8 @@ def test_rerun_is_idempotent(store: Store) -> None:
     Returns:
         None.
     """
-    actions = Fleet(store)
-    kw = {
+    actions: Fleet = Fleet(store)
+    keyword_arguments: dict[str, object] = {
         "settings": Settings(),
         "fetch": load_fetch(),
         "swarm": FakeSwarm(),
@@ -512,11 +539,11 @@ def test_rerun_is_idempotent(store: Store) -> None:
         "providers": actions,
         "dry_run": False,
     }
-    run_pipeline(**kw)
-    before = len(actions.calls)
-    s = run_pipeline(**kw)
-    assert s.processed == 0
-    assert [c for c in actions.calls[before:] if c[0] != "prepare"] == []
+    run_pipeline(**keyword_arguments)
+    before: int = len(actions.calls)
+    summary: RunSummary = run_pipeline(**keyword_arguments)
+    assert summary.processed == 0
+    assert [call for call in actions.calls[before:] if call[0] != "prepare"] == []
 
 
 def test_auto_with_already_unsubscribed_sender_is_skipped(store: Store) -> None:
@@ -529,7 +556,7 @@ def test_auto_with_already_unsubscribed_sender_is_skipped(store: Store) -> None:
         None.
     """
     store.mark_unsubscribed("home", "promo@dealzone.example.com")
-    actions = Fleet(store)
+    actions: Fleet = Fleet(store)
     run_pipeline(
         settings=Settings(),
         fetch=load_fetch(),
@@ -554,8 +581,8 @@ def test_undecided_mails_get_no_actions(store: Store) -> None:
     Returns:
         None.
     """
-    actions = Fleet(store)
-    s = run_pipeline(
+    actions: Fleet = Fleet(store)
+    summary: RunSummary = run_pipeline(
         settings=Settings(),
         fetch=load_fetch(),
         swarm=FakeSwarm(skip={"work:m01", "home:m09"}),
@@ -563,8 +590,10 @@ def test_undecided_mails_get_no_actions(store: Store) -> None:
         providers=actions,
         dry_run=False,
     )
-    assert s.undecided == 2 and s.processed == 10
-    assert not [c for c in actions.calls if len(c) > 1 and c[1] in {"work:m01", "home:m09"}]
+    assert summary.undecided == 2 and summary.processed == 10
+    assert not [
+        call for call in actions.calls if len(call) > 1 and call[1] in {"work:m01", "home:m09"}
+    ]
     assert not store.is_decided("work:m01")
 
 
@@ -578,8 +607,8 @@ def test_failed_batch_is_marked_undecided_and_run_is_partial(store: Store, tmp_p
     Returns:
         None.
     """
-    swarm = FakeSwarm(fail_on_call=1)
-    s = run_pipeline(
+    swarm: FakeSwarm = FakeSwarm(fail_on_call=1)
+    summary: RunSummary = run_pipeline(
         settings=Settings(batch_size=6, dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),
         swarm=swarm,
@@ -588,10 +617,10 @@ def test_failed_batch_is_marked_undecided_and_run_is_partial(store: Store, tmp_p
         dry_run=True,
     )
     assert len(swarm.calls) == 2
-    assert s.undecided == 6 and s.processed == 6
-    dry = Store(Path(s.dry_run_store))
-    assert dry.latest_run().status == "partial"
-    assert dry.get_mail("work:m01") is not None and not dry.is_decided("work:m01")
+    assert summary.undecided == 6 and summary.processed == 6
+    dry_summary: Store = Store(Path(summary.dry_run_store))
+    assert dry_summary.latest_run().status == "partial"
+    assert dry_summary.get_mail("work:m01") is not None and not dry_summary.is_decided("work:m01")
 
 
 def _pending(store: Store, mail_id: str, kind: str) -> int:
@@ -617,14 +646,14 @@ def test_approve_delete_trashes_and_marks_done(store: Store) -> None:
     Returns:
         None.
     """
-    for m in load_mails():
-        store.upsert_mail(m)
-    actions = Fleet(store)
-    aid = _pending(store, "work:m06", "delete")
-    a = resolve_approval(store, actions.lookup, aid, True)
-    assert a.status == "done" and ("trash", "work:m06") in actions.calls
+    for mail in load_mails():
+        store.upsert_mail(mail)
+    actions: Fleet = Fleet(store)
+    approval_id: int = _pending(store, "work:m06", "delete")
+    approval: Approval = resolve_approval(store, actions.lookup, approval_id, True)
+    assert approval.status == "done" and ("trash", "work:m06") in actions.calls
     with pytest.raises(ValueError):
-        resolve_approval(store, actions.lookup, aid, True)
+        resolve_approval(store, actions.lookup, approval_id, True)
 
 
 def test_approve_unsubscribe_allows_get(store: Store) -> None:
@@ -636,11 +665,13 @@ def test_approve_unsubscribe_allows_get(store: Store) -> None:
     Returns:
         None.
     """
-    for m in load_mails():
-        store.upsert_mail(m)
-    actions = Fleet(store)
-    a = resolve_approval(store, actions.lookup, _pending(store, "home:m11", "unsubscribe"), True)
-    assert a.status == "done" and ("unsub", "home:m11", True) in actions.calls
+    for mail in load_mails():
+        store.upsert_mail(mail)
+    actions: Fleet = Fleet(store)
+    approval: Approval = resolve_approval(
+        store, actions.lookup, _pending(store, "home:m11", "unsubscribe"), True
+    )
+    assert approval.status == "done" and ("unsub", "home:m11", True) in actions.calls
 
 
 def test_approval_on_missing_mail_marks_failed(store: Store) -> None:
@@ -652,12 +683,12 @@ def test_approval_on_missing_mail_marks_failed(store: Store) -> None:
     Returns:
         None.
     """
-    actions = Fleet(store, trash_ok=False)
+    actions: Fleet = Fleet(store, trash_ok=False)
     for mail in load_mails():
         store.upsert_mail(mail)
-    known_approval_id = _pending(store, "work:m06", "delete")
+    known_approval_id: int = _pending(store, "work:m06", "delete")
     assert resolve_approval(store, actions.lookup, known_approval_id, True).status == "failed"
-    missing_approval_id = _pending(store, "work:ghost", "delete")
+    missing_approval_id: int = _pending(store, "work:ghost", "delete")
     assert resolve_approval(store, actions.lookup, missing_approval_id, True).status == "failed"
 
 
@@ -670,9 +701,9 @@ def test_reject_marks_rejected(store: Store) -> None:
     Returns:
         None.
     """
-    actions = Fleet(store)
-    aid = _pending(store, "work:m06", "delete")
-    assert resolve_approval(store, actions.lookup, aid, False).status == "rejected"
+    actions: Fleet = Fleet(store)
+    approval_id: int = _pending(store, "work:m06", "delete")
+    assert resolve_approval(store, actions.lookup, approval_id, False).status == "rejected"
     assert actions.calls == []
 
 
@@ -793,10 +824,15 @@ def _dry_then_live(store: Store, tmp_path: Path) -> tuple[FakeSwarm, Fleet, RunS
         The swarm, the providers and the live run summary.
     """
     swarm, actions = FakeSwarm(), Fleet(store)
-    settings = Settings(dry_run_dir=tmp_path / "dry_runs")
-    kw = {"settings": settings, "fetch": load_fetch(), "swarm": swarm, "store": store}
-    run_pipeline(**kw, providers=actions, dry_run=True)
-    live = run_pipeline(**kw, providers=actions, dry_run=False)
+    settings: Settings = Settings(dry_run_dir=tmp_path / "dry_runs")
+    keyword_arguments: dict[str, object] = {
+        "settings": settings,
+        "fetch": load_fetch(),
+        "swarm": swarm,
+        "store": store,
+    }
+    run_pipeline(**keyword_arguments, providers=actions, dry_run=True)
+    live: RunSummary = run_pipeline(**keyword_arguments, providers=actions, dry_run=False)
     return swarm, actions, live
 
 
@@ -812,8 +848,14 @@ def test_dry_run_then_live_applies_actions(store: Store, tmp_path: Path) -> None
     """
     swarm, actions, live = _dry_then_live(store, tmp_path)
     assert len(swarm.calls) == 2
-    assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["work:m01", "work:m02"]
-    assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["home:m09", "home:m10"]
+    assert sorted(call[1] for call in actions.calls if call[0] == "flag") == [
+        "work:m01",
+        "work:m02",
+    ]
+    assert sorted(call[1] for call in actions.calls if call[0] == "unsub") == [
+        "home:m09",
+        "home:m10",
+    ]
     assert live.auto_unsubscribed == 2
     assert kinds(store) == [
         ("home:m11", "unsubscribe"),
@@ -834,7 +876,7 @@ def test_live_run_does_not_reapply(store: Store, tmp_path: Path) -> None:
         None.
     """
     _, actions, _ = _dry_then_live(store, tmp_path)
-    before = len(actions.calls)
+    before: int = len(actions.calls)
     run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),
@@ -843,7 +885,7 @@ def test_live_run_does_not_reapply(store: Store, tmp_path: Path) -> None:
         providers=actions,
         dry_run=False,
     )
-    assert [c for c in actions.calls[before:] if c[0] != "prepare"] == []
+    assert [call for call in actions.calls[before:] if call[0] != "prepare"] == []
 
 
 def test_resolved_approval_not_recreated_by_live_run(store: Store) -> None:
@@ -858,14 +900,19 @@ def test_resolved_approval_not_recreated_by_live_run(store: Store) -> None:
     Returns:
         None.
     """
-    actions = Fleet(store)
-    kw = {"settings": Settings(), "fetch": load_fetch(), "swarm": FakeSwarm(), "store": store}
-    run_pipeline(**kw, providers=actions, dry_run=False)
+    actions: Fleet = Fleet(store)
+    keyword_arguments: dict[str, object] = {
+        "settings": Settings(),
+        "fetch": load_fetch(),
+        "swarm": FakeSwarm(),
+        "store": store,
+    }
+    run_pipeline(**keyword_arguments, providers=actions, dry_run=False)
     for approval in store.list_approvals():
         resolve_approval(store, actions.lookup, approval.id, False)
     store.db.execute("UPDATE decisions SET applied = 0")
     store.db.commit()
-    live = run_pipeline(**kw, providers=actions, dry_run=False)
+    live: RunSummary = run_pipeline(**keyword_arguments, providers=actions, dry_run=False)
     assert store.list_approvals() == []
     assert live.approvals_added == 0
 
@@ -879,10 +926,15 @@ def test_digest_not_blank_after_rerun(store: Store) -> None:
     Returns:
         None.
     """
-    kw = {"settings": Settings(), "fetch": load_fetch(), "swarm": FakeSwarm(), "store": store}
-    run_pipeline(**kw, providers=Fleet(store), dry_run=False)
-    s = run_pipeline(**kw, providers=Fleet(store), dry_run=False)
-    assert s.digest == "No new mail since the last run."
+    keyword_arguments: dict[str, object] = {
+        "settings": Settings(),
+        "fetch": load_fetch(),
+        "swarm": FakeSwarm(),
+        "store": store,
+    }
+    run_pipeline(**keyword_arguments, providers=Fleet(store), dry_run=False)
+    summary: RunSummary = run_pipeline(**keyword_arguments, providers=Fleet(store), dry_run=False)
+    assert summary.digest == "No new mail since the last run."
     assert store.latest_run().digest == "No new mail since the last run."
 
 
@@ -895,8 +947,8 @@ def test_all_undecided_batch_marks_partial(store: Store) -> None:
     Returns:
         None.
     """
-    ids = {m.id for m in load_mails()}
-    s = run_pipeline(
+    ids: set[str] = {mail.id for mail in load_mails()}
+    summary: RunSummary = run_pipeline(
         settings=Settings(),
         fetch=load_fetch(),
         swarm=FakeSwarm(skip=ids),
@@ -904,7 +956,7 @@ def test_all_undecided_batch_marks_partial(store: Store) -> None:
         providers=Fleet(store),
         dry_run=False,
     )
-    assert s.undecided == 12
+    assert summary.undecided == 12
     assert store.latest_run().status == "partial"
 
 
@@ -938,12 +990,19 @@ def test_undecided_mails_retried_next_run(store: Store) -> None:
     Returns:
         None.
     """
-    kw = {"settings": Settings(), "store": store, "providers": Fleet(store), "dry_run": False}
-    run_pipeline(**kw, fetch=load_fetch(), swarm=FakeSwarm(skip={"work:m01", "work:m03"}))
-    swarm = FakeSwarm()
-    s = run_pipeline(**kw, fetch=empty_fetch(), swarm=swarm)
+    keyword_arguments: dict[str, object] = {
+        "settings": Settings(),
+        "store": store,
+        "providers": Fleet(store),
+        "dry_run": False,
+    }
+    run_pipeline(
+        **keyword_arguments, fetch=load_fetch(), swarm=FakeSwarm(skip={"work:m01", "work:m03"})
+    )
+    swarm: FakeSwarm = FakeSwarm()
+    summary: RunSummary = run_pipeline(**keyword_arguments, fetch=empty_fetch(), swarm=swarm)
     assert swarm.calls == [["work:m03", "work:m01"]]
-    assert s.processed == 2 and store.is_decided("work:m01")
+    assert summary.processed == 2 and store.is_decided("work:m01")
 
 
 def test_crash_marks_run_failed(store: Store) -> None:
@@ -981,7 +1040,7 @@ def test_crash_marks_run_failed(store: Store) -> None:
             providers=fleet,
             dry_run=False,
         )
-    run = store.latest_run()
+    run: RunRecord | None = store.latest_run()
     assert run.status == "failed" and run.finished_at is not None
     assert "labels exploded" in run.digest
 
@@ -995,13 +1054,13 @@ def test_double_approve_runs_action_once(store: Store) -> None:
     Returns:
         None.
     """
-    for m in load_mails():
-        store.upsert_mail(m)
+    for stored_mail in load_mails():
+        store.upsert_mail(stored_mail)
 
-    actions = Fleet(store)
+    actions: Fleet = Fleet(store)
     actions["work"].trash_hook = lambda mail: time.sleep(0.05)
-    aid = _pending(store, "work:m06", "delete")
-    results = []
+    approval_id: int = _pending(store, "work:m06", "delete")
+    results: list[Any] = []
 
     def approve() -> None:
         """Approve the delete approval and record the outcome.
@@ -1010,16 +1069,16 @@ def test_double_approve_runs_action_once(store: Store) -> None:
             None.
         """
         try:
-            results.append(resolve_approval(store, actions.lookup, aid, True).status)
+            results.append(resolve_approval(store, actions.lookup, approval_id, True).status)
         except ValueError:
             results.append("not pending")
 
-    threads = [threading.Thread(target=approve) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert [c for c in actions.calls if c[0] == "trash"] == [("trash", "work:m06")]
+    threads: list[threading.Thread] = [threading.Thread(target=approve) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert [call for call in actions.calls if call[0] == "trash"] == [("trash", "work:m06")]
     assert sorted(results) == ["done", "not pending"]
 
 
@@ -1032,8 +1091,8 @@ def test_approve_action_exception_marks_failed(store: Store) -> None:
     Returns:
         None.
     """
-    for m in load_mails():
-        store.upsert_mail(m)
+    for stored_mail in load_mails():
+        store.upsert_mail(stored_mail)
 
     def broken(mail: MailItem) -> None:
         """Raise on every trash call.
@@ -1051,10 +1110,10 @@ def test_approve_action_exception_marks_failed(store: Store) -> None:
 
     fleet: Fleet = Fleet(store)
     fleet["work"].trash_hook = broken
-    aid = _pending(store, "work:m06", "delete")
+    approval_id: int = _pending(store, "work:m06", "delete")
     with pytest.raises(RuntimeError):
-        resolve_approval(store, fleet.lookup, aid, True)
-    assert store.get_approval(aid).status == "failed"
+        resolve_approval(store, fleet.lookup, approval_id, True)
+    assert store.get_approval(approval_id).status == "failed"
 
 
 def test_refuses_when_run_in_progress(store: Store, tmp_path: Path) -> None:
@@ -1068,7 +1127,7 @@ def test_refuses_when_run_in_progress(store: Store, tmp_path: Path) -> None:
         None.
     """
     store.start_run(dry_run=False)
-    swarm = FakeSwarm()
+    swarm: FakeSwarm = FakeSwarm()
     with pytest.raises(RunInProgress):
         run_pipeline(
             settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
@@ -1093,8 +1152,8 @@ def test_stale_running_run_is_ignored(store: Store) -> None:
     """
     from datetime import UTC, datetime, timedelta
 
-    run = store.start_run(dry_run=False)
-    old = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    run: str = store.start_run(dry_run=False)
+    old: str = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
     store.db.execute("UPDATE runs SET started_at=? WHERE id=?", (old, run))
     assert not store.has_running_run()
 
@@ -1113,15 +1172,15 @@ def test_cli_run_refuses_when_run_in_progress(
     """
     from pigeon.cli import main
 
-    db = tmp_path / "cli.db"
-    Store(db).start_run(dry_run=False)
-    monkeypatch.setenv("PIGEON_DB_PATH", str(db))
+    database_path: Path = tmp_path / "cli.db"
+    Store(database_path).start_run(dry_run=False)
+    monkeypatch.setenv("PIGEON_DB_PATH", str(database_path))
     monkeypatch.setattr(
-        "pigeon.cli.build_providers", lambda *args: pytest.fail("must not touch Gmail")
+        "pigeon.cli.build_providers", lambda *arguments: pytest.fail("must not touch Gmail")
     )
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(SystemExit) as exit_info:
         main(["run"])
-    assert "run already in progress" in str(exc.value.code)
+    assert "run already in progress" in str(exit_info.value.code)
 
 
 def test_dry_run_keeps_only_newest_stores(
@@ -1137,10 +1196,10 @@ def test_dry_run_keeps_only_newest_stores(
     Returns:
         None.
     """
-    stamps = iter(["20261201T000000Z", "20261202T000000Z", "20261203T000000Z"])
+    stamps: Iterator[str] = iter(["20261201T000000Z", "20261202T000000Z", "20261203T000000Z"])
     monkeypatch.setattr("pigeon.pipeline.dry_run_stamp", lambda: next(stamps))
-    dry_dir = tmp_path / "dry_runs"
-    settings = Settings(dry_run_dir=dry_dir, dry_run_keep=2)
+    dry_run_directory: Path = tmp_path / "dry_runs"
+    settings: Settings = Settings(dry_run_dir=dry_run_directory, dry_run_keep=2)
     written: list[Path] = []
     for _ in range(3):
         summary: RunSummary = run_pipeline(
@@ -1152,7 +1211,9 @@ def test_dry_run_keeps_only_newest_stores(
             dry_run=True,
         )
         written.append(Path(summary.dry_run_store))
-    remaining = sorted(path.name.split("-")[0] for path in dry_dir.glob("*.db"))
+    remaining: list[str] = sorted(
+        path.name.split("-")[0] for path in dry_run_directory.glob("*.db")
+    )
     assert remaining == ["20261202T000000Z", "20261203T000000Z"]
     assert not written[0].exists()
     assert written[2].is_file()
@@ -1176,7 +1237,7 @@ def test_dry_run_on_populated_store_skips_decided_mails(store: Store, tmp_path: 
         providers=Fleet(store),
         dry_run=False,
     )
-    swarm = FakeSwarm()
+    swarm: FakeSwarm = FakeSwarm()
     summary: RunSummary = run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),
@@ -1201,7 +1262,7 @@ def test_account_error_stops_run_and_marks_rest_undecided(store: Store, tmp_path
     Returns:
         None.
     """
-    swarm = FakeSwarm(account_error_on_call=2)
+    swarm: FakeSwarm = FakeSwarm(account_error_on_call=2)
     summary: RunSummary = run_pipeline(
         settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),
@@ -1212,12 +1273,12 @@ def test_account_error_stops_run_and_marks_rest_undecided(store: Store, tmp_path
     )
     assert len(swarm.calls) == 2
     assert summary.processed == 5 and summary.undecided == 7
-    assert [m.id for m in load_mails() if not store.is_decided(m.id)] == [
-        m.id for m in load_mails()[5:]
+    assert [mail.id for mail in load_mails() if not store.is_decided(mail.id)] == [
+        mail.id for mail in load_mails()[5:]
     ]
     assert summary.digest.startswith("Run stopped: ")
     assert "credit balance is too low" in summary.digest
-    run = store.latest_run()
+    run: RunRecord | None = store.latest_run()
     assert run.status == "failed" and run.digest == summary.digest
     assert summary.status == "failed"
 
@@ -1232,7 +1293,7 @@ def test_account_error_on_first_batch_sends_no_further_batch(store: Store, tmp_p
     Returns:
         None.
     """
-    swarm = FakeSwarm(account_error_on_call=1)
+    swarm: FakeSwarm = FakeSwarm(account_error_on_call=1)
     summary: RunSummary = run_pipeline(
         settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
         fetch=load_fetch(),

@@ -1,3 +1,5 @@
+"""Tests for the swarm schema models and mail id helpers."""
+
 from datetime import UTC, datetime
 
 import pytest

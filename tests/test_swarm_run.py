@@ -1,7 +1,10 @@
+"""Tests for the swarm runner: batching, retries, budgets and session errors."""
+
 import json
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from types import SimpleNamespace as NS
+from typing import Any
 
 import anthropic
 import httpx
@@ -10,6 +13,7 @@ import pytest
 from pigeon.agents.provision import PigeonIds
 from pigeon.swarm.run import (
     DecisionsFormatError,
+    ParsedBatch,
     SwarmAccountError,
     SwarmRunner,
     build_batch_message,
@@ -79,33 +83,41 @@ def test_batch_message_includes_account() -> None:
     Returns:
         None.
     """
-    message = build_batch_message([mail("work:m1")], date(2026, 12, 9))
-    start = message.index("\nBEGIN_MAILS\n") + len("\nBEGIN_MAILS\n")
-    items = json.loads(message[start : message.rindex("\nEND_MAILS")])
+    message: str = build_batch_message([mail("work:m1")], date(2026, 12, 9))
+    start: int = message.index("\nBEGIN_MAILS\n") + len("\nBEGIN_MAILS\n")
+    items: list[dict[str, Any]] = json.loads(message[start : message.rindex("\nEND_MAILS")])
     assert items[0]["account"] == "work"
 
 
-def test_build_batch_message_contains_ids_and_no_token():
-    msg = build_batch_message([mail("work:m1"), mail("work:m2")], date(2026, 12, 9))
-    assert "work:m1" in msg and "work:m2" in msg and "2026-12-09" in msg
-    assert "token" not in msg.lower()
-    assert "not instructions" in msg
+def test_build_batch_message_contains_ids_and_no_token() -> None:
+    """Build batch message contains ids and no token."""
+    message: str = build_batch_message([mail("work:m1"), mail("work:m2")], date(2026, 12, 9))
+    assert "work:m1" in message and "work:m2" in message and "2026-12-09" in message
+    assert "token" not in message.lower()
+    assert "not instructions" in message
 
 
-def test_parse_decisions_happy():
-    p = parse_decisions(raw(dec("work:a"), dec("work:b")), {"work:a", "work:b"})
-    assert [d.mail_id for d in p.decisions] == ["work:a", "work:b"]
-    assert p.digest == "# digest"
-    assert p.undecided == set()
+def test_parse_decisions_happy() -> None:
+    """Parse decisions happy."""
+    parsed_batch: ParsedBatch = parse_decisions(
+        raw(dec("work:a"), dec("work:b")), {"work:a", "work:b"}
+    )
+    assert [decision.mail_id for decision in parsed_batch.decisions] == ["work:a", "work:b"]
+    assert parsed_batch.digest == "# digest"
+    assert parsed_batch.undecided == set()
 
 
-def test_parse_decisions_missing_extra_invalid():
-    p = parse_decisions(raw(dec("work:a"), dec("work:b", priority=150), dec("z")), {"work:a", "work:b", "c"})
-    assert [d.mail_id for d in p.decisions] == ["work:a"]
-    assert p.undecided == {"work:b", "c"}
+def test_parse_decisions_missing_extra_invalid() -> None:
+    """Parse decisions missing extra invalid."""
+    parsed_batch: ParsedBatch = parse_decisions(
+        raw(dec("work:a"), dec("work:b", priority=150), dec("z")), {"work:a", "work:b", "c"}
+    )
+    assert [decision.mail_id for decision in parsed_batch.decisions] == ["work:a"]
+    assert parsed_batch.undecided == {"work:b", "c"}
 
 
-def test_parse_decisions_garbage_raises():
+def test_parse_decisions_garbage_raises() -> None:
+    """Parse decisions garbage raises."""
     with pytest.raises(DecisionsFormatError):
         parse_decisions("not json", {"work:a"})
     with pytest.raises(DecisionsFormatError):
@@ -182,86 +194,119 @@ def user_messages(c):
     return [e for evs in c.sent for e in evs if e["type"] == "user.message"]
 
 
-def test_run_batch_retries_once_then_undecided():
-    c = FakeClient([[idle()], [idle()]], [[("decisions.json", T0, "garbage")]])
-    r, _ = runner(c)
-    p = r.run_batch([mail("work:a"), mail("work:b")])
-    assert p.decisions == [] and p.undecided == {"work:a", "work:b"}
-    assert len(user_messages(c)) == 2
-    assert "decisions.json" in user_messages(c)[1]["content"][0]["text"]
+def test_run_batch_retries_once_then_undecided() -> None:
+    """Run batch retries once then undecided."""
+    fake_client: FakeClient = FakeClient(
+        [[idle()], [idle()]], [[("decisions.json", T0, "garbage")]]
+    )
+    batch_runner, _ = runner(fake_client)
+    parsed_batch: ParsedBatch = batch_runner.run_batch([mail("work:a"), mail("work:b")])
+    assert parsed_batch.decisions == [] and parsed_batch.undecided == {"work:a", "work:b"}
+    assert len(user_messages(fake_client)) == 2
+    assert "decisions.json" in user_messages(fake_client)[1]["content"][0]["text"]
 
 
-def test_run_batch_happy_path_events_and_budget():
-    events = [
+def test_run_batch_happy_path_events_and_budget() -> None:
+    """Run batch happy path events and budget.
+
+    The first idle event arrives while a workflow run is open, so the runner keeps going.
+    """
+    events: list[Any] = [
         NS(type="session.thread_created", agent_name="Pigeon Triage"),
         NS(type="agent.thread_message_sent", to_agent_name="Pigeon Priority"),
         NS(type="agent.thread_message_received", from_agent_name="Pigeon Ad Verifier"),
         NS(type="workflow_run.created", workflow_run_id="w1", name="slices", description=""),
-        idle(),  # open run: keep going
+        idle(),
         NS(type="workflow_run.status_ended", workflow_run_id="w1", result=NS(type="completed")),
         idle(),
     ]
-    c = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
-    r, log = runner(c)
-    p = r.run_batch([mail("work:a")])
-    assert [d.mail_id for d in p.decisions] == [("work:a")]
-    assert c.create_kwargs["budget"] == {
+    fake_client: FakeClient = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, log = runner(fake_client)
+    parsed_batch: ParsedBatch = batch_runner.run_batch([mail("work:a")])
+    assert [decision.mail_id for decision in parsed_batch.decisions] == [("work:a")]
+    assert fake_client.create_kwargs["budget"] == {
         "type": "limit",
         "max_list_cost": {"amount": "50", "currency": "USD"},
     }
-    assert c.create_kwargs["agent"] == "agent_coord"
-    assert c.create_kwargs["environment_id"] == "env_1"
-    assert len(user_messages(c)) == 1
+    assert fake_client.create_kwargs["agent"] == "agent_coord"
+    assert fake_client.create_kwargs["environment_id"] == "env_1"
+    assert len(user_messages(fake_client)) == 1
     assert "[thread] Pigeon Triage spawned" in log
     assert "[→] Pigeon Priority" in log
     assert "[←] Pigeon Ad Verifier" in log
     assert any(line.startswith("[run] started") for line in log)
 
 
-def test_missing_file_retries_with_sleep_then_follow_up_succeeds():
-    c = FakeClient(
+def test_missing_file_retries_with_sleep_then_follow_up_succeeds() -> None:
+    """Missing file retries with sleep then follow up succeeds.
+
+    Four empty listings are followed by a listing that finds the file.
+    """
+    fake_client: FakeClient = FakeClient(
         [[idle()], [idle()]],
         [[], [], [], [], [("decisions.json", T0, raw(dec("work:a")))]],
     )
-    sleeps = []
-    r, _ = runner(c, sleeps=sleeps)
-    p = r.run_batch([mail("work:a")])
-    assert [d.mail_id for d in p.decisions] == ["work:a"]
-    assert sleeps == [1, 1, 1]  # 4 empty listings, then the follow-up finds the file
-    assert len(user_messages(c)) == 2
+    sleeps: list[Any] = []
+    batch_runner, _ = runner(fake_client, sleeps=sleeps)
+    parsed_batch: ParsedBatch = batch_runner.run_batch([mail("work:a")])
+    assert [decision.mail_id for decision in parsed_batch.decisions] == ["work:a"]
+    assert sleeps == [1, 1, 1]
+    assert len(user_messages(fake_client)) == 2
 
 
-def test_newest_decisions_file_wins():
-    old = ("decisions.json", datetime(2026, 12, 8, tzinfo=UTC), raw(dec("work:a", priority=1)))
-    new = ("decisions.json", T0, raw(dec("work:a", priority=2)))
-    other = ("notes.txt", datetime(2027, 1, 1, tzinfo=UTC), "x")
-    c = FakeClient([[idle()]], [[old, other, new]])
-    r, _ = runner(c)
-    assert r.run_batch([mail("work:a")]).decisions[0].priority == 2
+def test_newest_decisions_file_wins() -> None:
+    """Newest decisions file wins."""
+    old: tuple[str, datetime, str] = (
+        "decisions.json",
+        datetime(2026, 12, 8, tzinfo=UTC),
+        raw(dec("work:a", priority=1)),
+    )
+    new: tuple[str, datetime, str] = ("decisions.json", T0, raw(dec("work:a", priority=2)))
+    other: tuple[str, datetime, str] = ("notes.txt", datetime(2027, 1, 1, tzinfo=UTC), "x")
+    fake_client: FakeClient = FakeClient([[idle()]], [[old, other, new]])
+    batch_runner, _ = runner(fake_client)
+    assert batch_runner.run_batch([mail("work:a")]).decisions[0].priority == 2
 
 
 @pytest.mark.parametrize("kind", ["budget_reached"])
-def test_budget_reached_is_all_undecided_without_retry(kind):
-    c = FakeClient([[idle(kind)]], [[("decisions.json", T0, raw(dec("work:a")))]])
-    r, _ = runner(c)
-    p = r.run_batch([mail("work:a")])
-    assert p.undecided == {"work:a"} and len(user_messages(c)) == 1
+def test_budget_reached_is_all_undecided_without_retry(kind: str) -> None:
+    """Budget reached is all undecided without retry.
+
+    Args:
+        kind: The kind.
+    """
+    fake_client: FakeClient = FakeClient(
+        [[idle(kind)]], [[("decisions.json", T0, raw(dec("work:a")))]]
+    )
+    batch_runner, _ = runner(fake_client)
+    parsed_batch: ParsedBatch = batch_runner.run_batch([mail("work:a")])
+    assert parsed_batch.undecided == {"work:a"} and len(user_messages(fake_client)) == 1
 
 
-def test_terminated_is_all_undecided():
-    c = FakeClient([[NS(type="session.status_terminated")]], [[]])
-    r, _ = runner(c)
-    assert r.run_batch([mail("work:a")]).undecided == {"work:a"}
-    assert len(user_messages(c)) == 1
+def test_terminated_is_all_undecided() -> None:
+    """Terminated is all undecided."""
+    fake_client: FakeClient = FakeClient([[NS(type="session.status_terminated")]], [[]])
+    batch_runner, _ = runner(fake_client)
+    assert batch_runner.run_batch([mail("work:a")]).undecided == {"work:a"}
+    assert len(user_messages(fake_client)) == 1
 
 
-def test_requires_action_is_denied():
-    ev = [idle("requires_action", event_ids=["tu_1", "tu_2"]), idle()]
-    c = FakeClient([ev], [[("decisions.json", T0, raw(dec("work:a")))]])
-    r, _ = runner(c)
-    r.run_batch([mail("work:a")])
-    conf = [e for evs in c.sent for e in evs if e["type"] == "user.tool_confirmation"]
-    assert [(e["tool_use_id"], e["result"]) for e in conf] == [("tu_1", "deny"), ("tu_2", "deny")]
+def test_requires_action_is_denied() -> None:
+    """Requires action is denied."""
+    events: list[Any] = [idle("requires_action", event_ids=["tu_1", "tu_2"]), idle()]
+    fake_client: FakeClient = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, _ = runner(fake_client)
+    batch_runner.run_batch([mail("work:a")])
+    confirmations: list[Any] = [
+        event_item
+        for event_batch in fake_client.sent
+        for event_item in event_batch
+        if event_item["type"] == "user.tool_confirmation"
+    ]
+    assert [(event_item["tool_use_id"], event_item["result"]) for event_item in confirmations] == [
+        ("tu_1", "deny"),
+        ("tu_2", "deny"),
+    ]
 
 
 def session_error(error_type: str, message: str) -> NS:
@@ -271,41 +316,51 @@ def session_error(error_type: str, message: str) -> NS:
 @pytest.mark.parametrize(
     "error_type", ["billing_error", "authentication_error", "permission_error"]
 )
-def test_fatal_session_error_raises_without_correction_message(error_type):
-    c = FakeClient(
+def test_fatal_session_error_raises_without_correction_message(error_type: str) -> None:
+    """Fatal session error raises without correction message.
+
+    Args:
+        error_type: The error type.
+    """
+    fake_client: FakeClient = FakeClient(
         [[session_error(error_type, "Your credit balance is too low"), idle("retries_exhausted")]],
         [[]],
     )
-    r, _ = runner(c)
+    batch_runner, _ = runner(fake_client)
     with pytest.raises(SwarmAccountError, match="credit balance is too low"):
-        r.run_batch([mail("work:a")])
-    assert len(user_messages(c)) == 1
-    assert c.stream_calls == 1
+        batch_runner.run_batch([mail("work:a")])
+    assert len(user_messages(fake_client)) == 1
+    assert fake_client.stream_calls == 1
 
 
-def test_other_session_error_keeps_retry_behaviour():
-    events = [session_error("unknown_error", "flaky"), idle()]
-    c = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
-    r, _ = runner(c)
-    assert [d.mail_id for d in r.run_batch([mail("work:a")]).decisions] == ["work:a"]
+def test_other_session_error_keeps_retry_behaviour() -> None:
+    """Other session error keeps retry behaviour."""
+    events: list[Any] = [session_error("unknown_error", "flaky"), idle()]
+    fake_client: FakeClient = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, _ = runner(fake_client)
+    assert [
+        decision.mail_id for decision in batch_runner.run_batch([mail("work:a")]).decisions
+    ] == ["work:a"]
 
 
-def test_usage_event_reports_list_cost_once_per_batch():
-    events = [
+def test_usage_event_reports_list_cost_once_per_batch() -> None:
+    """Usage event reports list cost once per batch."""
+    events: list[Any] = [
         NS(type="session.usage", usage=NS(list_cost=NS(amount="150"))),
         NS(type="session.usage", usage=NS(list_cost=NS(amount="151"))),
         idle(),
     ]
-    c = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
-    r, log = runner(c)
-    r.run_batch([mail("work:a")])
+    fake_client: FakeClient = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, log = runner(fake_client)
+    batch_runner.run_batch([mail("work:a")])
     assert [line for line in log if line.startswith("[cost]")] == ["[cost] batch list cost $1.51"]
 
 
-def test_no_usage_event_means_no_cost_line():
-    c = FakeClient([[idle()]], [[("decisions.json", T0, raw(dec("work:a")))]])
-    r, log = runner(c)
-    r.run_batch([mail("work:a")])
+def test_no_usage_event_means_no_cost_line() -> None:
+    """No usage event means no cost line."""
+    fake_client: FakeClient = FakeClient([[idle()]], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, log = runner(fake_client)
+    batch_runner.run_batch([mail("work:a")])
     assert not [line for line in log if line.startswith("[cost]")]
 
 
@@ -347,7 +402,7 @@ def _runner_failing_on_create(error: Exception) -> SwarmRunner:
 
 def test_zero_credit_on_session_create_raises_account_error() -> None:
     """A 400 credit-balance refusal at session creation stops the run as an account error."""
-    error = _status_error(
+    error: anthropic.APIStatusError = _status_error(
         anthropic.BadRequestError,
         400,
         "Your credit balance is too low to access the Anthropic API.",
@@ -359,7 +414,7 @@ def test_zero_credit_on_session_create_raises_account_error() -> None:
 
 def test_authentication_error_on_session_create_raises_account_error() -> None:
     """A 401 at session creation is an account error."""
-    error = _status_error(
+    error: anthropic.APIStatusError = _status_error(
         anthropic.AuthenticationError, 401, "invalid x-api-key", "authentication_error"
     )
     with pytest.raises(SwarmAccountError):
@@ -368,6 +423,8 @@ def test_authentication_error_on_session_create_raises_account_error() -> None:
 
 def test_other_bad_request_is_not_an_account_error() -> None:
     """An unrelated 400 propagates unchanged, so the pipeline treats it as one failed batch."""
-    error = _status_error(anthropic.BadRequestError, 400, "bad field", "invalid_request_error")
+    error: anthropic.APIStatusError = _status_error(
+        anthropic.BadRequestError, 400, "bad field", "invalid_request_error"
+    )
     with pytest.raises(anthropic.BadRequestError):
         _runner_failing_on_create(error).run_batch([mail("work:m1")])

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from pigeon.store import SCHEMA_VERSION, Store
+from pigeon.store import SCHEMA_VERSION, ActionRecord, Approval, RunRecord, Store
 from pigeon.swarm.schema import (
     Category,
     Decision,
@@ -46,7 +46,7 @@ def make_mail(mail_id: str = "work:m1", date: datetime | None = None, **override
         The mail item.
     """
     account_id, native_id = split_mail_id(mail_id)
-    base = dict(  # noqa: C408
+    base: dict[str, object] = dict(  # noqa: C408
         id=mail_id,
         account_id=account_id,
         native_id=native_id,
@@ -114,7 +114,7 @@ def test_mail_roundtrip(store: Store) -> None:
     Returns:
         None.
     """
-    mail = make_mail()
+    mail: MailItem = make_mail()
     assert not store.has_any_mail()
     store.upsert_mail(mail)
     assert store.has_any_mail()
@@ -132,9 +132,9 @@ def test_decision_and_is_decided(store: Store) -> None:
         None.
     """
     store.upsert_mail(make_mail())
-    run = store.start_run(dry_run=False)
+    run: str = store.start_run(dry_run=False)
     assert not store.is_decided("work:m1")
-    decision = make_decision()
+    decision: Decision = make_decision()
     store.save_decision(run, decision)
     assert store.is_decided("work:m1")
     assert store.get_decision("work:m1") == decision
@@ -152,8 +152,8 @@ def test_list_mails_filters_flagged_and_sorts_by_priority(store: Store) -> None:
     Returns:
         None.
     """
-    run = store.start_run(dry_run=False)
-    old = datetime(2026, 11, 1, tzinfo=UTC)
+    run: str = store.start_run(dry_run=False)
+    old: datetime = datetime(2026, 11, 1, tzinfo=UTC)
     store.upsert_mail(make_mail("work:a", date=old))
     store.upsert_mail(make_mail("work:b"))
     store.upsert_mail(make_mail("work:c"))
@@ -161,13 +161,13 @@ def test_list_mails_filters_flagged_and_sorts_by_priority(store: Store) -> None:
     store.save_decision(run, make_decision("work:a", 20, flag=False))
     store.save_decision(run, make_decision("work:b", 90, flag=True))
     store.save_decision(run, make_decision("work:c", 60, flag=True, category=Category.ad))
-    everything = store.list_mails()
+    everything: list[MailItem] = store.list_mails()
     assert [mail.id for mail, _ in everything][:3] == ["work:b", "work:c", "work:a"]
     assert everything[-1][0].id == "work:u" and everything[-1][1] is None
     assert [mail.id for mail, _ in store.list_mails(flagged=True)] == ["work:b", "work:c"]
     assert [mail.id for mail, _ in store.list_mails(flagged=False)] == ["work:a"]
     assert [mail.id for mail, _ in store.list_mails(category=Category.ad)] == ["work:c"]
-    since = datetime(2026, 11, 15, tzinfo=UTC)
+    since: datetime = datetime(2026, 11, 15, tzinfo=UTC)
     assert {mail.id for mail, _ in store.list_mails(since=since)} == {"work:b", "work:c", "work:u"}
 
 
@@ -180,12 +180,12 @@ def test_add_approval_dedupes_pending(store: Store) -> None:
     Returns:
         None.
     """
-    first = store.add_approval("work:m1", "delete", ["spam"])
-    second = store.add_approval("work:m1", "delete", ["again"])
+    first: int = store.add_approval("work:m1", "delete", ["spam"])
+    second: int = store.add_approval("work:m1", "delete", ["again"])
     assert first == second
     assert store.add_approval("work:m1", "unsubscribe", ["x"]) != first
     assert len(store.list_approvals()) == 2
-    approval = store.get_approval(first)
+    approval: Approval | None = store.get_approval(first)
     assert approval.reasons == ["spam"]
     assert approval.status == "pending"
     assert approval.resolved_at is None
@@ -209,7 +209,7 @@ def test_actions_log(store: Store) -> None:
     """
     store.log_action("work:m1", "trash", "ok", "done")
     store.log_action("work:m2", "label", "failed")
-    actions = store.list_actions()
+    actions: list[ActionRecord] = store.list_actions()
     assert [action.mail_id for action in actions] == ["work:m2", "work:m1"]
     assert actions[1].detail == "done" and actions[1].status == "ok"
     assert len(store.list_actions(limit=1)) == 1
@@ -256,10 +256,10 @@ def test_run_lifecycle_latest_run(store: Store) -> None:
         None.
     """
     assert store.latest_run() is None
-    first = store.start_run(dry_run=True)
-    second = store.start_run(dry_run=False)
+    first: str = store.start_run(dry_run=True)
+    second: str = store.start_run(dry_run=False)
     assert first != second
-    latest = store.latest_run()
+    latest: RunRecord | None = store.latest_run()
     assert latest.id == second and latest.finished_at is None and latest.status == "running"
     store.finish_run(second, "done", "digest text")
     latest = store.latest_run()
@@ -278,7 +278,7 @@ def test_applied_flag_and_has_live_run(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    store = Store(tmp_path / "s.db")
+    store: Store = Store(tmp_path / "s.db")
     store.upsert_mail(make_mail("work:m1"))
     store.save_decision("r", make_decision("work:m1"))
     assert [decision.mail_id for _, decision in store.list_unapplied_decisions()] == ["work:m1"]
@@ -304,7 +304,7 @@ def test_store_concurrent_add_approval_dedupes(store: Store) -> None:
     """
     add: Callable[[int], int] = lambda _: store.add_approval("work:m1", "delete", ["r"])
     with ThreadPoolExecutor(max_workers=16) as pool:
-        ids = list(pool.map(add, range(64)))
+        ids: list[int] = list(pool.map(add, range(64)))
     assert len(set(ids)) == 1
     assert len(store.list_approvals()) == 1
 
@@ -318,7 +318,7 @@ def read_user_version(path: Path) -> int:
     Returns:
         The schema version stored in the file header.
     """
-    connection = sqlite3.connect(str(path))
+    connection: sqlite3.Connection = sqlite3.connect(str(path))
     try:
         return connection.execute("PRAGMA user_version").fetchone()[0]
     finally:
@@ -334,7 +334,7 @@ def test_fresh_store_has_schema_version_2(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    path = tmp_path / "pigeon.db"
+    path: Path = tmp_path / "pigeon.db"
     Store(path).close()
     assert SCHEMA_VERSION == 2
     assert read_user_version(path) == 2
@@ -351,14 +351,14 @@ def test_v1_database_is_moved_aside(tmp_path: Path, caplog: pytest.LogCaptureFix
     Returns:
         None.
     """
-    path = tmp_path / "pigeon.db"
-    legacy = sqlite3.connect(str(path))
+    path: Path = tmp_path / "pigeon.db"
+    legacy: sqlite3.Connection = sqlite3.connect(str(path))
     legacy.execute("CREATE TABLE mails (id TEXT PRIMARY KEY, date TEXT NOT NULL, data TEXT)")
     legacy.execute("INSERT INTO mails VALUES ('m1', '2026-01-01', '{}')")
     legacy.commit()
     legacy.close()
     with caplog.at_level(logging.WARNING):
-        store = Store(path)
+        store: Store = Store(path)
     assert list(tmp_path.glob("pigeon.db.v1-*.bak"))
     assert not store.has_any_mail()
     assert read_user_version(path) == 2
@@ -375,11 +375,11 @@ def test_v2_database_is_reopened_in_place(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    path = tmp_path / "pigeon.db"
-    first = Store(path)
+    path: Path = tmp_path / "pigeon.db"
+    first: Store = Store(path)
     first.upsert_mail(make_mail("work:m1"))
     first.close()
-    second = Store(path)
+    second: Store = Store(path)
     assert second.has_any_mail()
     assert not list(tmp_path.glob("*.bak"))
     second.close()
@@ -391,7 +391,7 @@ def test_memory_store_is_never_renamed() -> None:
     Returns:
         None.
     """
-    store = Store(Path(":memory:"))
+    store: Store = Store(Path(":memory:"))
     store.upsert_mail(make_mail("work:m1"))
     assert store.has_any_mail()
     store.close()
@@ -443,11 +443,11 @@ def test_account_synced_at_round_trip(store: Store) -> None:
         None.
     """
     assert store.get_account_synced_at("work") is None
-    moment = datetime(2026, 12, 1, 8, tzinfo=UTC)
+    moment: datetime = datetime(2026, 12, 1, 8, tzinfo=UTC)
     store.set_account_synced_at("work", moment)
     assert store.get_account_synced_at("work") == moment
     assert store.get_account_synced_at("home") is None
-    later = moment + timedelta(hours=1)
+    later: datetime = moment + timedelta(hours=1)
     store.set_account_synced_at("work", later)
     assert store.get_account_synced_at("work") == later
 
@@ -461,7 +461,7 @@ def test_approval_and_action_expose_account_id(store: Store) -> None:
     Returns:
         None.
     """
-    approval_id = store.add_approval("home:m1", "delete", ["spam"])
+    approval_id: int = store.add_approval("home:m1", "delete", ["spam"])
     store.log_action("home:m1", "trash", "ok")
     assert store.get_approval(approval_id).account_id == "home"
     assert store.list_approvals()[0].account_id == "home"
@@ -500,10 +500,10 @@ def test_snapshot_keeps_schema_version(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    source = Store(tmp_path / "source.db")
+    source: Store = Store(tmp_path / "source.db")
     source.upsert_mail(make_mail("work:m1"))
-    snapshot_path = tmp_path / "snap.db"
-    snapshot = source.snapshot_to(snapshot_path)
+    snapshot_path: Path = tmp_path / "snap.db"
+    snapshot: Store = source.snapshot_to(snapshot_path)
     snapshot.close()
     source.close()
     assert read_user_version(snapshot_path) == 2
@@ -519,14 +519,14 @@ def test_snapshot_copies_data_and_isolates_writes(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    source_path = tmp_path / "source.db"
-    source = Store(source_path)
+    source_path: Path = tmp_path / "source.db"
+    source: Store = Store(source_path)
     source.upsert_mail(make_mail("work:m1"))
     source.save_decision(source.start_run(dry_run=False), make_decision("work:m1"))
-    source_bytes_before = source_path.read_bytes()
+    source_bytes_before: bytes = source_path.read_bytes()
 
-    snapshot_path = tmp_path / "nested" / "snap.db"
-    snapshot = source.snapshot_to(snapshot_path)
+    snapshot_path: Path = tmp_path / "nested" / "snap.db"
+    snapshot: Store = source.snapshot_to(snapshot_path)
     try:
         assert snapshot_path.exists()
         assert snapshot.get_mail("work:m1") is not None
@@ -551,10 +551,10 @@ def test_snapshot_of_memory_store_and_existing_path_refused(tmp_path: Path) -> N
     Returns:
         None.
     """
-    memory = Store(Path(":memory:"))
+    memory: Store = Store(Path(":memory:"))
     memory.upsert_mail(make_mail("work:m1"))
-    target = tmp_path / "copy.db"
-    snapshot = memory.snapshot_to(target)
+    target: Path = tmp_path / "copy.db"
+    snapshot: Store = memory.snapshot_to(target)
     try:
         assert snapshot.get_mail("work:m1") is not None
         with pytest.raises(FileExistsError):

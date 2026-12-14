@@ -1,3 +1,5 @@
+"""Tests for the local HTTP API."""
+
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6,6 +8,7 @@ from typing import Any, NoReturn
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from httpx import Response
 
 from pigeon.accounts.model import Account
 from pigeon.api import Deps, create_app
@@ -29,7 +32,7 @@ def make_mail(mail_id: str, hour: int = 12, **overrides: Any) -> MailItem:
         The mail item.
     """
     account_id, native_id = split_mail_id(mail_id)
-    base = dict(  # noqa: C408
+    base: dict[str, object] = dict(  # noqa: C408
         id=mail_id, account_id=account_id, native_id=native_id, thread_id="t-" + mail_id, from_name="Ann", from_addr="ann@example.com",
         to=["me@example.com"], cc=[], subject=f"Subject {mail_id}",
         date=datetime(2026, 12, 8, hour, tzinfo=UTC), snippet="snip", body=f"body of {mail_id}",
@@ -194,12 +197,20 @@ def client(store: Store, actions: FakeActions) -> TestClient:
     return TestClient(create_app(make_deps(store, actions)))
 
 
-def seed(store):
+def seed(store: Store) -> str:
+    """Store four mails and one finished run with three decisions.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        The id of the finished run.
+    """
     store.upsert_mail(make_mail("work:m1", 9))
     store.upsert_mail(make_mail("work:m2", 10))
     store.upsert_mail(make_mail("work:m3", 11))
     store.upsert_mail(make_mail("work:m4", 12))
-    run = store.start_run(False)
+    run: str = store.start_run(False)
     store.save_decision(run, make_decision("work:m1", "work", 40, True))
     store.save_decision(run, make_decision("work:m2", "personal", 90, True))
     store.save_decision(run, make_decision("work:m3", "newsletter", 10, False))
@@ -211,49 +222,78 @@ def test_digest_404_when_no_run(client):
     assert client.get("/digest/today").status_code == 404
 
 
-def test_digest_returns_flagged_sorted(client, store):
-    run = seed(store)
-    r = client.get("/digest/today")
-    assert r.status_code == 200
-    body = r.json()
+def test_digest_returns_flagged_sorted(client: TestClient, store: Store) -> None:
+    """Digest returns flagged sorted.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
+    run: str = seed(store)
+    response: Response = client.get("/digest/today")
+    assert response.status_code == 200
+    body: dict[str, Any] = response.json()
     assert body["run_id"] == run
     assert body["digest"] == "# Digest"
     assert body["finished_at"] is not None
-    assert [m["id"] for m in body["flagged"]] == ["work:m2", "work:m1"]
+    assert [mail["id"] for mail in body["flagged"]] == ["work:m2", "work:m1"]
     assert "body" not in body["flagged"][0]
     assert body["flagged"][0]["decision"]["category"] == "personal"
 
 
-def test_digest_skips_running_run(client, store):
-    run = seed(store)
+def test_digest_skips_running_run(client: TestClient, store: Store) -> None:
+    """Digest skips running run.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
+    run: str = seed(store)
     store.start_run(False)
-    body = client.get("/digest/today").json()
+    body: dict[str, Any] = client.get("/digest/today").json()
     assert body["run_id"] == run and body["digest"] == "# Digest"
 
 
-def test_digest_flagged_limited_to_window(client, store):
+def test_digest_flagged_limited_to_window(client: TestClient, store: Store) -> None:
+    """Digest flagged limited to window.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
     seed(store)
     store.upsert_mail(make_mail("work:old", date=datetime(2026, 12, 6, 9, tzinfo=UTC)))
-    run = store.start_run(False)
+    run: str = store.start_run(False)
     store.save_decision(run, make_decision("work:old", "work", 99, True))
     store.finish_run(run, "ok", "d")
-    assert [m["id"] for m in client.get("/digest/today").json()["flagged"]] == [
+    assert [mail["id"] for mail in client.get("/digest/today").json()["flagged"]] == [
         "work:m2",
         "work:m1",
     ]
 
 
-def test_mails_filter_flagged(client, store):
+def test_mails_filter_flagged(client: TestClient, store: Store) -> None:
+    """Mails filter flagged.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
     seed(store)
-    assert {m["id"] for m in client.get("/mails").json()} == {
+    assert {mail["id"] for mail in client.get("/mails").json()} == {
         "work:m1",
         "work:m2",
         "work:m3",
         "work:m4",
     }
-    assert [m["id"] for m in client.get("/mails?flagged=true").json()] == ["work:m2", "work:m1"]
-    assert [m["id"] for m in client.get("/mails?category=newsletter").json()] == ["work:m3"]
-    undecided = next(m for m in client.get("/mails").json() if m["id"] == "work:m4")
+    assert [mail["id"] for mail in client.get("/mails?flagged=true").json()] == [
+        "work:m2",
+        "work:m1",
+    ]
+    assert [mail["id"] for mail in client.get("/mails?category=newsletter").json()] == ["work:m3"]
+    undecided: dict[str, Any] = next(
+        mail for mail in client.get("/mails").json() if mail["id"] == "work:m4"
+    )
     assert undecided["decision"] is None
     assert undecided["date"].endswith(("Z", "+00:00"))
 
@@ -266,23 +306,38 @@ def test_mail_404(client):
     assert client.get("/mails/nope").status_code == 404
 
 
-def test_mail_detail_has_body_and_decision(client, store):
+def test_mail_detail_has_body_and_decision(client: TestClient, store: Store) -> None:
+    """Mail detail has body and decision.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
     seed(store)
-    j = client.get("/mails/work:m2").json()
-    assert j["body"] == "body of work:m2"
-    assert j["decision"]["priority"] == 90
+    detail: dict[str, Any] = client.get("/mails/work:m2").json()
+    assert detail["body"] == "body of work:m2"
+    assert detail["decision"]["priority"] == 90
     assert client.get("/mails/work:m4").json()["decision"] is None
 
 
-def test_approve_flow_and_409_on_second_approve(client, store, actions):
+def test_approve_flow_and_409_on_second_approve(
+    client: TestClient, store: Store, actions: FakeActions
+) -> None:
+    """Approve flow and 409 on second approve.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+        actions: The provider fake used by the test.
+    """
     seed(store)
-    aid = store.add_approval("work:m3", "delete", ["stale"])
-    assert [a["id"] for a in client.get("/approvals").json()] == [aid]
-    r = client.post(f"/approvals/{aid}", json={"approve": True})
-    assert r.status_code == 200
-    assert r.json()["status"] == "done"
+    approval_id: int = store.add_approval("work:m3", "delete", ["stale"])
+    assert [approval["id"] for approval in client.get("/approvals").json()] == [approval_id]
+    response: Response = client.post(f"/approvals/{approval_id}", json={"approve": True})
+    assert response.status_code == 200
+    assert response.json()["status"] == "done"
     assert actions.trashed == ["work:m3"]
-    assert client.post(f"/approvals/{aid}", json={"approve": True}).status_code == 409
+    assert client.post(f"/approvals/{approval_id}", json={"approve": True}).status_code == 409
     assert client.post("/approvals/999", json={"approve": True}).status_code == 404
     assert client.get("/approvals").json() == []
 
@@ -311,31 +366,43 @@ def test_reject_does_not_need_gmail(store: Store) -> None:
         """
         raise HTTPException(503, "no gmail")
 
-    deps = make_deps(
+    deps: Deps = make_deps(
         store, providers=no_gmail, provider_for=no_gmail, swarm=no_gmail, reply=no_gmail
     )
-    c = TestClient(create_app(deps))
+    test_client: TestClient = TestClient(create_app(deps))
     seed(store)
-    aid = store.add_approval("work:m3", "delete", ["stale"])
-    r = c.post(f"/approvals/{aid}", json={"approve": False})
-    assert r.status_code == 200
-    assert r.json()["status"] == "rejected"
+    approval_id: int = store.add_approval("work:m3", "delete", ["stale"])
+    response: Response = test_client.post(f"/approvals/{approval_id}", json={"approve": False})
+    assert response.status_code == 200
+    assert response.json()["status"] == "rejected"
 
 
-def test_batch_approvals_partial_failure(client, store, actions):
+def test_batch_approvals_partial_failure(
+    client: TestClient, store: Store, actions: FakeActions
+) -> None:
+    """Batch approvals partial failure.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+        actions: The provider fake used by the test.
+    """
     seed(store)
-    a1 = store.add_approval("work:m1", "delete", ["x"])
-    a2 = store.add_approval("work:m2", "delete", ["y"])
-    store.resolve_approval(a2, "rejected")
-    a3 = store.add_approval("work:m3", "delete", ["z"])
-    r = client.post("/approvals/batch", json={"ids": [a1, a2, 999, a3], "approve": True})
-    assert r.status_code == 200
-    out = r.json()
-    assert [(o["id"], o["ok"], o["error"]) for o in out] == [
-        (a1, True, None),
-        (a2, False, "not pending"),
+    first_approval: int = store.add_approval("work:m1", "delete", ["x"])
+    second_approval: int = store.add_approval("work:m2", "delete", ["y"])
+    store.resolve_approval(second_approval, "rejected")
+    third_approval: int = store.add_approval("work:m3", "delete", ["z"])
+    response: Response = client.post(
+        "/approvals/batch",
+        json={"ids": [first_approval, second_approval, 999, third_approval], "approve": True},
+    )
+    assert response.status_code == 200
+    out: list[dict[str, Any]] = response.json()
+    assert [(outcome["id"], outcome["ok"], outcome["error"]) for outcome in out] == [
+        (first_approval, True, None),
+        (second_approval, False, "not pending"),
         (999, False, "not found"),
-        (a3, True, None),
+        (third_approval, True, None),
     ]
     assert out[0]["approval"]["status"] == "done"
     assert out[1]["approval"] is None
@@ -354,7 +421,7 @@ def test_actions_limit(client: TestClient, store: Store) -> None:
     """
     for index in range(5):
         store.log_action("work:m1", f"a{index}", "ok", "d")
-    rows = client.get("/actions?limit=2").json()
+    rows: list[dict[str, Any]] = client.get("/actions?limit=2").json()
     assert [row["action"] for row in rows] == ["a4", "a3"]
     assert set(rows[0]) == {"id", "account_id", "mail_id", "action", "status", "detail", "at"}
 
@@ -370,36 +437,36 @@ def test_post_runs_dry_run(store: Store, monkeypatch: pytest.MonkeyPatch, tmp_pa
     Returns:
         None.
     """
-    seen = {}
+    seen: dict[Any, Any] = {}
 
-    def fake_run_pipeline(**kw: Any) -> RunSummary:
+    def fake_run_pipeline(**keyword_arguments: Any) -> RunSummary:
         """Record the pipeline arguments and return a fixed summary.
 
         Args:
-            **kw: The keyword arguments of `run_pipeline`.
+            **keyword_arguments: The keyword arguments of `run_pipeline`.
 
         Returns:
             A fixed summary.
         """
-        seen.update(kw)
+        seen.update(keyword_arguments)
         return RunSummary(run_id="r1", processed=2, digest="d")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
-    mails = [make_mail("work:m1")]
-    swarm = FakeSwarm()
-    fetch = FetchResult(mails=mails, synced={}, errors={})
-    deps = make_deps(
+    mails: list[MailItem] = [make_mail("work:m1")]
+    swarm: FakeSwarm = FakeSwarm()
+    fetch: FetchResult = FetchResult(mails=mails, synced={}, errors={})
+    deps: Deps = make_deps(
         store,
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         providers=lambda: pytest.fail("no providers on a dry run"),
         swarm=lambda: swarm,
         fetch=lambda: fetch,
     )
-    c = TestClient(create_app(deps))
-    r = c.post("/runs", json={"dry_run": True})
-    assert r.status_code == 200
-    assert r.json()["run_id"] == "r1"
-    assert r.json()["processed"] == 2
+    test_client: TestClient = TestClient(create_app(deps))
+    response: Response = test_client.post("/runs", json={"dry_run": True})
+    assert response.status_code == 200
+    assert response.json()["run_id"] == "r1"
+    assert response.json()["processed"] == 2
     assert seen["dry_run"] is True
     assert seen["providers"] is None
     assert seen["swarm"] is swarm
@@ -420,24 +487,24 @@ def test_post_runs_reports_dry_run_store(
         None.
     """
 
-    def fake_run_pipeline(**kw: Any) -> RunSummary:
+    def fake_run_pipeline(**keyword_arguments: Any) -> RunSummary:
         """Return a summary that depends on the dry-run flag.
 
         Args:
-            **kw: The keyword arguments of `run_pipeline`.
+            **keyword_arguments: The keyword arguments of `run_pipeline`.
 
         Returns:
             A summary with or without a dry-run store path.
         """
-        if kw["dry_run"]:
+        if keyword_arguments["dry_run"]:
             return RunSummary(run_id="r1", dry_run_store="/snap/x.db")
         return RunSummary(run_id="r2")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
-    deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"))
-    c = TestClient(create_app(deps))
-    assert c.post("/runs", json={"dry_run": True}).json()["dry_run_store"] == "/snap/x.db"
-    assert c.post("/runs", json={"dry_run": False}).json()["dry_run_store"] == ""
+    deps: Deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"))
+    test_client: TestClient = TestClient(create_app(deps))
+    assert test_client.post("/runs", json={"dry_run": True}).json()["dry_run_store"] == "/snap/x.db"
+    assert test_client.post("/runs", json={"dry_run": False}).json()["dry_run_store"] == ""
 
 
 def test_post_runs_live_uses_providers(
@@ -453,10 +520,10 @@ def test_post_runs_live_uses_providers(
     Returns:
         None.
     """
-    seen = {}
+    seen: dict[Any, Any] = {}
     monkeypatch.setattr(
         "pigeon.api.run_pipeline",
-        lambda **kw: seen.update(kw) or RunSummary(run_id="r2"),
+        lambda **keyword_arguments: seen.update(keyword_arguments) or RunSummary(run_id="r2"),
     )
     assert client.post("/runs", json={"dry_run": False}).status_code == 200
     assert seen["providers"] == {"work": actions}
@@ -484,35 +551,54 @@ def test_post_runs_503_without_provisioning(store: Store) -> None:
         """
         raise HTTPException(503, "run `pigeon provision` first")
 
-    deps = make_deps(store, swarm=missing, reply=missing)
-    r = TestClient(create_app(deps)).post("/runs", json={"dry_run": False})
-    assert r.status_code == 503
-    assert r.json()["detail"] == "run `pigeon provision` first"
+    deps: Deps = make_deps(store, swarm=missing, reply=missing)
+    response: Response = TestClient(create_app(deps)).post("/runs", json={"dry_run": False})
+    assert response.status_code == 503
+    assert response.json()["detail"] == "run `pigeon provision` first"
 
 
-def test_chat_streams_text(client, store):
+def test_chat_streams_text(client: TestClient, store: Store) -> None:
+    """Chat streams text.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
     seed(store)
-    r = client.post("/mails/work:m1/chat", json={"message": "hi"})
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/plain")
-    assert "utf-8" in r.headers["content-type"]
-    assert r.text == "Hello re work:m1: hi"
+    response: Response = client.post("/mails/work:m1/chat", json={"message": "hi"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "utf-8" in response.headers["content-type"]
+    assert response.text == "Hello re work:m1: hi"
     assert client.post("/mails/nope/chat", json={"message": "hi"}).status_code == 404
 
 
-def test_draft_saved(client, store):
+def test_draft_saved(client: TestClient, store: Store) -> None:
+    """Draft saved.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+    """
     seed(store)
-    r = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
-    assert r.status_code == 200
-    assert r.json() == {"draft_id": "d1", "account_id": "work"}
+    response: Response = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
+    assert response.status_code == 200
+    assert response.json() == {"draft_id": "d1", "account_id": "work"}
     assert client.post("/mails/nope/draft", json={"body": "x"}).status_code == 404
 
 
-def test_draft_502_on_gmail_failure(client, store, actions):
+def test_draft_502_on_gmail_failure(client: TestClient, store: Store, actions: FakeActions) -> None:
+    """Draft 502 on gmail failure.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+        actions: The provider fake used by the test.
+    """
     seed(store)
     actions.draft_id = None
-    r = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
-    assert r.status_code == 502
+    response: Response = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
+    assert response.status_code == 502
 
 
 def test_post_runs_requires_body(store: Store) -> None:
@@ -524,10 +610,10 @@ def test_post_runs_requires_body(store: Store) -> None:
     Returns:
         None.
     """
-    deps = make_deps(store, swarm=lambda: pytest.fail("swarm called"))
-    c = TestClient(create_app(deps))
-    assert c.post("/runs").status_code == 422
-    assert c.post("/runs", json={}).status_code == 422
+    deps: Deps = make_deps(store, swarm=lambda: pytest.fail("swarm called"))
+    test_client: TestClient = TestClient(create_app(deps))
+    assert test_client.post("/runs").status_code == 422
+    assert test_client.post("/runs", json={}).status_code == 422
 
 
 def test_post_runs_concurrent_returns_409(
@@ -545,11 +631,11 @@ def test_post_runs_concurrent_returns_409(
     """
     started, release = threading.Event(), threading.Event()
 
-    def slow_pipeline(**kw: Any) -> RunSummary:
+    def slow_pipeline(**keyword_arguments: Any) -> RunSummary:
         """Block until released, then return a fixed summary.
 
         Args:
-            **kw: The keyword arguments of `run_pipeline`.
+            **keyword_arguments: The keyword arguments of `run_pipeline`.
 
         Returns:
             A fixed summary.
@@ -559,19 +645,21 @@ def test_post_runs_concurrent_returns_409(
         return RunSummary(run_id="r1")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", slow_pipeline)
-    deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"))
-    c = TestClient(create_app(deps))
-    first = {}
-    t = threading.Thread(target=lambda: first.update(r=c.post("/runs", json={"dry_run": True})))
-    t.start()
+    deps: Deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"))
+    test_client: TestClient = TestClient(create_app(deps))
+    first: dict[Any, Any] = {}
+    thread: threading.Thread = threading.Thread(
+        target=lambda: first.update(r=test_client.post("/runs", json={"dry_run": True}))
+    )
+    thread.start()
     assert started.wait(5)
-    r = c.post("/runs", json={"dry_run": True})
-    assert r.status_code == 409
-    assert r.json()["detail"] == "run already in progress"
+    response: Response = test_client.post("/runs", json={"dry_run": True})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "run already in progress"
     release.set()
-    t.join(5)
+    thread.join(5)
     assert first["r"].status_code == 200
-    assert c.post("/runs", json={"dry_run": True}).status_code == 200
+    assert test_client.post("/runs", json={"dry_run": True}).status_code == 200
 
 
 def test_run_lock_released_by_worker(store: Store, tmp_path: Path) -> None:
@@ -584,7 +672,7 @@ def test_run_lock_released_by_worker(store: Store, tmp_path: Path) -> None:
     Returns:
         None.
     """
-    calls = []
+    calls: list[Any] = []
 
     def swarm() -> FakeSwarm:
         """Fail the first call with a 503, then return a swarm.
@@ -600,10 +688,10 @@ def test_run_lock_released_by_worker(store: Store, tmp_path: Path) -> None:
             raise HTTPException(503, "run `pigeon provision` first")
         return FakeSwarm()
 
-    deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"), swarm=swarm)
-    c = TestClient(create_app(deps))
-    assert c.post("/runs", json={"dry_run": True}).status_code == 503
-    assert c.post("/runs", json={"dry_run": True}).status_code == 200
+    deps: Deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"), swarm=swarm)
+    test_client: TestClient = TestClient(create_app(deps))
+    assert test_client.post("/runs", json={"dry_run": True}).status_code == 503
+    assert test_client.post("/runs", json={"dry_run": True}).status_code == 200
 
 
 def test_post_runs_409_when_run_in_progress_elsewhere(store: Store, tmp_path: Path) -> None:
@@ -617,14 +705,14 @@ def test_post_runs_409_when_run_in_progress_elsewhere(store: Store, tmp_path: Pa
         None.
     """
     store.start_run(False)
-    deps = make_deps(
+    deps: Deps = make_deps(
         store,
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
         fetch=lambda: pytest.fail("must not fetch"),
     )
-    r = TestClient(create_app(deps)).post("/runs", json={"dry_run": True})
-    assert r.status_code == 409
-    assert r.json()["detail"] == "run already in progress"
+    response: Response = TestClient(create_app(deps)).post("/runs", json={"dry_run": True})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "run already in progress"
 
 
 def test_untrusted_host_rejected(client):
@@ -706,7 +794,7 @@ def test_get_mail_with_colon_id(two_account_client: TestClient) -> None:
     Returns:
         None.
     """
-    response = two_account_client.get("/mails/work:m01")
+    response: Response = two_account_client.get("/mails/work:m01")
     assert response.status_code == 200
     assert response.json()["id"] == "work:m01"
 
@@ -720,9 +808,11 @@ def test_list_mails_repeated_account_filter(two_account_client: TestClient) -> N
     Returns:
         None.
     """
-    both = two_account_client.get("/mails", params=[("account", "work"), ("account", "home")])
-    only_home = two_account_client.get("/mails", params=[("account", "home")])
-    unknown = two_account_client.get("/mails", params=[("account", "gone")])
+    both: Response = two_account_client.get(
+        "/mails", params=[("account", "work"), ("account", "home")]
+    )
+    only_home: Response = two_account_client.get("/mails", params=[("account", "home")])
+    unknown: Response = two_account_client.get("/mails", params=[("account", "gone")])
     assert {mail["id"] for mail in both.json()} == {"work:m01", "home:m02"}
     assert [mail["id"] for mail in only_home.json()] == ["home:m02"]
     assert unknown.status_code == 200
@@ -759,8 +849,12 @@ def test_approvals_and_actions_filter_and_expose_account(
     store.add_approval("home:m02", "delete", ["stale"])
     store.log_action("work:m01", "trash", "ok")
     store.log_action("home:m02", "trash", "ok")
-    approvals = two_account_client.get("/approvals", params={"account": "home"}).json()
-    actions_log = two_account_client.get("/actions", params={"account": "work"}).json()
+    approvals: list[dict[str, Any]] = two_account_client.get(
+        "/approvals", params={"account": "home"}
+    ).json()
+    actions_log: list[dict[str, Any]] = two_account_client.get(
+        "/actions", params={"account": "work"}
+    ).json()
     assert [item["account_id"] for item in approvals] == ["home"]
     assert [item["account_id"] for item in actions_log] == ["work"]
     assert len(two_account_client.get("/approvals").json()) == 2
@@ -775,7 +869,7 @@ def test_get_accounts_has_no_secret_fields(two_account_client: TestClient) -> No
     Returns:
         None.
     """
-    response = two_account_client.get("/accounts")
+    response: Response = two_account_client.get("/accounts")
     assert response.status_code == 200
     assert set(response.json()[0]) == {"id", "provider", "address", "display_name"}
     assert [account["id"] for account in response.json()] == ["work", "home"]
@@ -790,7 +884,7 @@ def test_draft_defaults_to_mail_account(two_account_client: TestClient) -> None:
     Returns:
         None.
     """
-    response = two_account_client.post("/mails/home:m02/draft", json={"body": "Hi"})
+    response: Response = two_account_client.post("/mails/home:m02/draft", json={"body": "Hi"})
     assert response.json() == {"draft_id": "home-draft", "account_id": "home"}
 
 
@@ -803,7 +897,7 @@ def test_draft_from_other_account(two_account_client: TestClient) -> None:
     Returns:
         None.
     """
-    response = two_account_client.post(
+    response: Response = two_account_client.post(
         "/mails/work:m01/draft", json={"body": "Hi", "account_id": "home"}
     )
     assert response.json() == {"draft_id": "home-draft", "account_id": "home"}
@@ -818,7 +912,7 @@ def test_draft_unknown_account_is_422(two_account_client: TestClient) -> None:
     Returns:
         None.
     """
-    response = two_account_client.post(
+    response: Response = two_account_client.post(
         "/mails/work:m01/draft", json={"body": "Hi", "account_id": "gone"}
     )
     assert response.status_code == 422
@@ -851,7 +945,7 @@ def test_draft_account_without_auth_is_503(store: Store) -> None:
 
     seed_two_accounts(store)
     deps: Deps = make_deps(store, accounts=lambda: TWO_ACCOUNTS, provider_for=unauthorized)
-    response = TestClient(create_app(deps)).post(
+    response: Response = TestClient(create_app(deps)).post(
         "/mails/work:m01/draft", json={"body": "Hi", "account_id": "home"}
     )
     assert response.status_code == 503
@@ -885,7 +979,7 @@ def test_approve_for_removed_account_is_503_and_stays_pending(store: Store) -> N
     approval_id: int = store.add_approval("home:m02", "delete", ["stale"])
     deps: Deps = make_deps(store, provider_for=removed)
     client: TestClient = TestClient(create_app(deps))
-    response = client.post(f"/approvals/{approval_id}", json={"approve": True})
+    response: Response = client.post(f"/approvals/{approval_id}", json={"approve": True})
     assert response.status_code == 503
     assert client.get("/approvals").json()[0]["status"] == "pending"
 

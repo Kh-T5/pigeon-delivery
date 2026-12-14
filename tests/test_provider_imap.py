@@ -4,19 +4,19 @@ import imaplib
 import smtplib
 from datetime import UTC, date, datetime
 from email import message_from_bytes
-from email.message import EmailMessage
+from email.message import EmailMessage, Message
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import httpx
 import pytest
 
 from pigeon.accounts.model import Account, ImapSettings
 from pigeon.providers.imap import ImapProvider, imap_date
-from pigeon.store import Store
+from pigeon.store import ActionRecord, Store
 from pigeon.swarm.schema import Category, MailItem, UnsubscribeInfo
 
-NOW = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+NOW: datetime = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 
 
 def build_message(
@@ -38,7 +38,7 @@ def build_message(
     Returns:
         The raw RFC 822 message.
     """
-    text = (
+    text: str = (
         "From: Bob <Bob@Example.com>\n"
         "To: Me <me@home.com>\n"
         f"Subject: {subject}\n"
@@ -181,16 +181,16 @@ class FakeImap:
             self.moves.append((str(arguments[0]), str(arguments[1]).strip('"')))
             return ("OK", [b"done"])
         if command == "SEARCH":
-            criteria = tuple(str(item) for item in arguments if item is not None)
+            criteria: tuple[str, ...] = tuple(str(item) for item in arguments if item is not None)
             self.searches.append(criteria)
             if self.selected == "INBOX":
-                tokens = " ".join(str(uid) for uid in sorted(self.messages)).encode()
+                tokens: bytes = " ".join(str(uid) for uid in sorted(self.messages)).encode()
                 return ("OK", [tokens])
             return ("OK", [self.search_results.get(criteria[-1].strip('"'), b"")])
-        uid = int(str(arguments[0]))
+        uid: int = int(str(arguments[0]))
         self.fetch_specs.append(str(arguments[1]))
-        raw = self.messages[uid]
-        header = f"1 (UID {uid} FLAGS ({self.flags.get(uid, '')}) BODY[] {{{len(raw)}}}"
+        raw: bytes = self.messages[uid]
+        header: str = f"1 (UID {uid} FLAGS ({self.flags.get(uid, '')}) BODY[] {{{len(raw)}}}"
         return ("OK", [(header.encode(), raw), b")"])
 
 
@@ -255,7 +255,7 @@ def make_account(**overrides: str | None) -> Account:
     Returns:
         The account with id ``home``.
     """
-    settings = ImapSettings(
+    settings: ImapSettings = ImapSettings(
         imap_host="imap.home.com", smtp_host="smtp.home.com", username="me", **overrides
     )
     return Account(id="home", provider="imap", address="Me@Home.com", imap=settings)
@@ -278,7 +278,7 @@ def make_provider(
     Returns:
         The provider, its store and a list counting connection openings.
     """
-    store = Store(tmp_path / "pigeon.db")
+    store: Store = Store(tmp_path / "pigeon.db")
     openings: list[int] = []
 
     def connect() -> imaplib.IMAP4:
@@ -311,7 +311,7 @@ def make_provider(
             return refuse_smtp()
         return smtp
 
-    provider = ImapProvider(
+    provider: ImapProvider = ImapProvider(
         account=account or make_account(),
         connect=connect,
         smtp_connect=connect_smtp,
@@ -332,13 +332,13 @@ def test_fetch_recent_builds_scoped_ids(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[42] = build_message()
     fake.flags[42] = "\\Seen"
     provider, _, _ = make_provider(tmp_path, fake)
-    mails = provider.fetch_recent(48, 10)
+    mails: list[MailItem] = provider.fetch_recent(48, 10)
     assert len(mails) == 1
-    mail = mails[0]
+    mail: MailItem = mails[0]
     assert mail.id == "home:777.42"
     assert mail.native_id == "777.42"
     assert mail.account_id == "home"
@@ -359,11 +359,11 @@ def test_fetch_recent_drops_mail_before_exact_cutoff(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[1] = build_message(date_header="Thu, 10 Dec 2026 05:00:00 +0000")
     fake.messages[2] = build_message(date_header="Thu, 10 Dec 2026 09:00:00 +0000")
     provider, _, _ = make_provider(tmp_path, fake)
-    mails = provider.fetch_recent(6, 10)
+    mails: list[MailItem] = provider.fetch_recent(6, 10)
     assert [mail.native_id for mail in mails] == ["777.2"]
 
 
@@ -376,11 +376,11 @@ def test_fetch_recent_keeps_newest_uids_up_to_max(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     for uid in (1, 2, 3, 4):
         fake.messages[uid] = build_message(subject=f"mail {uid}")
     provider, _, _ = make_provider(tmp_path, fake)
-    mails = provider.fetch_recent(48, 2)
+    mails: list[MailItem] = provider.fetch_recent(48, 2)
     assert sorted(mail.native_id for mail in mails) == ["777.3", "777.4"]
     assert len(fake.fetch_specs) == 2
 
@@ -394,7 +394,7 @@ def test_fetch_recent_never_marks_read(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[1] = build_message()
     provider, _, _ = make_provider(tmp_path, fake)
     provider.fetch_recent(48, 10)
@@ -412,7 +412,7 @@ def test_fetch_recent_html_only_body_and_one_click_unsubscribe(tmp_path: Path) -
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[1] = build_message(
         body="<html><body><p>Big <b>sale</b></p></body></html>",
         content_type="text/html",
@@ -422,7 +422,7 @@ def test_fetch_recent_html_only_body_and_one_click_unsubscribe(tmp_path: Path) -
         ),
     )
     provider, _, _ = make_provider(tmp_path, fake)
-    mail = provider.fetch_recent(48, 10)[0]
+    mail: MailItem = provider.fetch_recent(48, 10)[0]
     assert mail.body == "Big sale"
     assert mail.snippet == "Big sale"
     assert mail.signals.one_click is True
@@ -440,13 +440,13 @@ def test_thread_id_from_references(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[1] = build_message(
         extra_headers="References: <root@x.com> <mid@x.com>\nIn-Reply-To: <mid@x.com>\n"
     )
     fake.messages[2] = build_message(extra_headers="In-Reply-To: <mid@x.com>\n")
     provider, _, _ = make_provider(tmp_path, fake)
-    mails = {mail.native_id: mail for mail in provider.fetch_recent(48, 10)}
+    mails: dict[str, MailItem] = {mail.native_id: mail for mail in provider.fetch_recent(48, 10)}
     assert mails["777.1"].thread_id == "<root@x.com>"
     assert mails["777.2"].thread_id == "<mid@x.com>"
 
@@ -469,7 +469,7 @@ def test_resolve_folder_prefers_override_then_special_use(tmp_path: Path) -> Non
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.list_lines = [
         b'(\\HasNoChildren) "/" "INBOX"',
         b'(\\HasNoChildren \\Sent) "/" "Sent Items"',
@@ -494,7 +494,7 @@ def test_has_sent_to_searches_sent_folder_and_caches_positive(tmp_path: Path) ->
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.list_lines = [b'(\\Sent) "/" "Sent"']
     fake.search_results["bob@example.com"] = b"5"
     provider, store, _ = make_provider(tmp_path, fake)
@@ -517,7 +517,7 @@ def test_has_sent_to_without_sent_folder_is_true(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     provider, _, _ = make_provider(tmp_path, fake)
     assert provider.has_sent_to("bob@example.com") is True
     assert fake.searches == []
@@ -532,7 +532,7 @@ def test_has_sent_to_unsafe_address_is_true(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     provider, _, openings = make_provider(tmp_path, fake)
     assert provider.has_sent_to('bob"@example.com') is True
     assert openings == []
@@ -547,7 +547,7 @@ def test_reconnects_once_after_abort(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[1] = build_message()
     provider, _, openings = make_provider(tmp_path, fake)
     fake.failures = 1
@@ -570,7 +570,7 @@ def build_inbox_mail(
     Returns:
         The fetched mail.
     """
-    mail = provider.fetch_recent(48, 10)[0]
+    mail: MailItem = provider.fetch_recent(48, 10)[0]
     return mail.model_copy(update={"list_unsubscribe": unsubscribe})
 
 
@@ -580,7 +580,7 @@ def single_mail_fake() -> FakeImap:
     Returns:
         The fake, with Sent, Trash, Drafts and Archive special-use folders.
     """
-    fake = FakeImap()
+    fake: FakeImap = FakeImap()
     fake.messages[42] = build_message()
     fake.list_lines = [
         b'(\\Trash) "/" "Trash"',
@@ -599,9 +599,9 @@ def test_flag_important_sets_flagged(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.flag_important(mail) is True
     assert fake.stores == [("42", "+FLAGS", "(\\Flagged)")]
     assert ("INBOX", False) in fake.selects
@@ -618,9 +618,9 @@ def test_label_category_uses_keyword_when_permitted(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, _, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.label_category(mail, Category.newsletter) is True
     assert fake.stores == [("42", "+FLAGS", "($Pigeon_Newsletter)")]
 
@@ -634,13 +634,13 @@ def test_label_category_skipped_without_custom_keywords(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     fake.permanent_flags = b"(\\Seen \\Flagged)"
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.label_category(mail, Category.work) is False
     assert fake.stores == []
-    action = store.list_actions()[0]
+    action: ActionRecord = store.list_actions()[0]
     assert action.status == "skipped"
     assert "custom keywords" in action.detail
 
@@ -654,9 +654,9 @@ def test_trash_moves_to_trash_folder(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.trash(mail) is True
     assert fake.moves == [("42", "Trash")]
     assert store.list_actions()[0].status == "ok"
@@ -671,16 +671,16 @@ def test_mutation_refused_after_uidvalidity_change(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     fake.uidvalidity = b"778"
     assert provider.trash(mail) is False
     assert provider.flag_important(mail) is False
     assert provider.label_category(mail, Category.work) is False
     assert fake.moves == []
     assert fake.stores == []
-    actions = store.list_actions()
+    actions: list[ActionRecord] = store.list_actions()
     assert len(actions) == 3
     assert all(action.status == "failed" and "UIDVALIDITY" in action.detail for action in actions)
 
@@ -694,10 +694,10 @@ def test_trash_without_move_capability_fails(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     fake.capabilities = ("IMAP4REV1",)
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.trash(mail) is False
     assert fake.moves == []
     assert store.list_actions()[0].status == "failed"
@@ -712,10 +712,10 @@ def test_trash_without_trash_folder_fails(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     fake.list_lines = []
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.trash(mail) is False
     assert "trash folder" in store.list_actions()[0].detail
 
@@ -729,9 +729,9 @@ def test_network_error_during_mutation_is_logged_not_raised(tmp_path: Path) -> N
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     fake.failures = 2
     assert provider.flag_important(mail) is False
     assert store.list_actions()[0].status == "failed"
@@ -746,7 +746,7 @@ def test_prepare_connects_and_raises_on_failure(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, _, openings = make_provider(tmp_path, fake)
     provider.prepare()
     assert len(openings) == 1
@@ -777,15 +777,15 @@ def test_create_draft_appends_with_draft_flag_from_account(tmp_path: Path) -> No
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
-    message_id = provider.create_draft(mail, "Thanks!")
+    mail: MailItem = build_inbox_mail(provider)
+    message_id: str | None = provider.create_draft(mail, "Thanks!")
     assert message_id is not None
     mailbox, flags, raw = fake.appends[0]
     assert mailbox == "Drafts"
     assert flags == "(\\Draft \\Seen)"
-    draft = message_from_bytes(raw)
+    draft: Message = message_from_bytes(raw)
     assert draft["From"] == "me@home.com"
     assert draft["In-Reply-To"] == "<own@example.com>"
     assert draft["Message-ID"] == message_id
@@ -801,10 +801,10 @@ def test_create_draft_without_drafts_folder_fails(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     fake.list_lines = []
     provider, store, _ = make_provider(tmp_path, fake)
-    mail = build_inbox_mail(provider)
+    mail: MailItem = build_inbox_mail(provider)
     assert provider.create_draft(mail, "Thanks!") is None
     assert fake.appends == []
     assert store.list_actions()[0].status == "failed"
@@ -819,10 +819,10 @@ def test_unsubscribe_mailto_sends_via_smtp_from_account(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
-    smtp = FakeSmtp()
+    fake: FakeImap = single_mail_fake()
+    smtp: FakeSmtp = FakeSmtp()
     provider, _, _ = make_provider(tmp_path, fake, smtp=smtp)
-    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    mail: MailItem = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
     assert provider.unsubscribe(mail) is True
     assert len(smtp.sent) == 1
     assert smtp.sent[0]["From"] == "me@home.com"
@@ -838,9 +838,9 @@ def test_unsubscribe_marks_sender_for_this_account_and_archives(tmp_path: Path) 
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     provider, store, _ = make_provider(tmp_path, fake, smtp=FakeSmtp())
-    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    mail: MailItem = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
     assert provider.unsubscribe(mail) is True
     assert fake.moves == [("42", "Archive")]
     assert store.was_unsubscribed("home", "bob@example.com") is True
@@ -856,12 +856,12 @@ def test_unsubscribe_without_archive_folder_logs_skipped_archive(tmp_path: Path)
     Returns:
         None.
     """
-    fake = single_mail_fake()
+    fake: FakeImap = single_mail_fake()
     fake.list_lines = []
     provider, store, _ = make_provider(tmp_path, fake, smtp=FakeSmtp())
-    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    mail: MailItem = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
     assert provider.unsubscribe(mail) is True
-    archive = [action for action in store.list_actions() if action.action == "archive"]
+    archive: list[Any] = [action for action in store.list_actions() if action.action == "archive"]
     assert archive[0].status == "skipped"
 
 
@@ -874,11 +874,11 @@ def test_smtp_failure_logs_failed_and_returns_false(tmp_path: Path) -> None:
     Returns:
         None.
     """
-    fake = single_mail_fake()
-    smtp = FakeSmtp()
+    fake: FakeImap = single_mail_fake()
+    smtp: FakeSmtp = FakeSmtp()
     smtp.error = smtplib.SMTPException("relay denied")
     provider, store, _ = make_provider(tmp_path, fake, smtp=smtp)
-    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    mail: MailItem = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
     assert provider.unsubscribe(mail) is False
     assert fake.moves == []
     assert store.was_unsubscribed("home", "bob@example.com") is False

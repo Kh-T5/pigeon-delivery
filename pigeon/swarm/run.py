@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Protocol
@@ -88,20 +88,29 @@ class BatchRunner(Protocol):
 
 
 def build_batch_message(mails: list[MailItem], today: date) -> str:
-    items = [
+    """Build the user message that hands a batch of mails to the swarm.
+
+    Args:
+        mails: The mails of the batch.
+        today: The date the swarm should treat as today.
+
+    Returns:
+        The message text, with one JSON item per mail.
+    """
+    items: list[dict[str, Collection[str]]] = [
         {
-            "id": m.id,
-            "account": m.account_id,
-            "from_name": m.from_name,
-            "from_addr": m.from_addr,
-            "to": m.to,
-            "cc": m.cc,
-            "subject": m.subject,
-            "date": m.date.isoformat(),
-            "body": m.body,
-            "signals": m.signals.model_dump(),
+            "id": mail.id,
+            "account": mail.account_id,
+            "from_name": mail.from_name,
+            "from_addr": mail.from_addr,
+            "to": mail.to,
+            "cc": mail.cc,
+            "subject": mail.subject,
+            "date": mail.date.isoformat(),
+            "body": mail.body,
+            "signals": mail.signals.model_dump(),
         }
-        for m in mails
+        for mail in mails
     ]
     return (
         f"Today is {today.isoformat()}. Triage the batch of {len(mails)} mails below by "

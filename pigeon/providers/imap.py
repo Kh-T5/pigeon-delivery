@@ -17,9 +17,9 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from email.errors import HeaderParseError
-from email.message import EmailMessage, Message
+from email.message import EmailMessage, Message, MIMEPart
 from email.utils import getaddresses, make_msgid, parsedate_to_datetime
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import httpx
 
@@ -30,16 +30,16 @@ from pigeon.providers.message import (
     normalize_address,
     parse_list_unsubscribe,
 )
-from pigeon.providers.unsubscribe import run_unsubscribe
+from pigeon.providers.unsubscribe import UnsubscribeOutcome, run_unsubscribe
 from pigeon.store import Store
-from pigeon.swarm.schema import Category, MailItem, Signals, make_mail_id
+from pigeon.swarm.schema import Category, MailItem, Signals, UnsubscribeInfo, make_mail_id
 
-FolderRole = Literal["sent", "trash", "drafts", "archive"]
-ResultType = TypeVar("ResultType")
+type FolderRole = Literal["sent", "trash", "drafts", "archive"]
+ResultType: TypeVar = TypeVar("ResultType")
 
-_SAFE_ADDRESS_PATTERN = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
-_FLAGS_PATTERN = re.compile(rb"FLAGS \(([^)]*)\)")
-_LIST_PATTERN = re.compile(r'^\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(.+)$')
+_SAFE_ADDRESS_PATTERN: re.Pattern[str] = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
+_FLAGS_PATTERN: re.Pattern[bytes] = re.compile(rb"FLAGS \(([^)]*)\)")
+_LIST_PATTERN: re.Pattern[str] = re.compile(r'^\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(.+)$')
 _SPECIAL_USE_ATTRIBUTES: dict[str, str] = {
     "sent": "\\sent",
     "trash": "\\trash",
@@ -60,7 +60,7 @@ _MONTH_ABBREVIATIONS: tuple[str, ...] = (
     "Nov",
     "Dec",
 )
-_SNIPPET_LENGTH = 200
+_SNIPPET_LENGTH: int = 200
 
 
 def _utc_now() -> datetime:
@@ -86,8 +86,8 @@ def open_imap(account: Account, password: str) -> imaplib.IMAP4:
         ValueError: If the account has no IMAP settings.
         imaplib.IMAP4.error: If the login is rejected.
     """
-    settings = _require_settings(account)
-    connection = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
+    settings: ImapSettings = _require_settings(account)
+    connection: imaplib.IMAP4_SSL = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
     connection.login(settings.username, password)
     return connection
 
@@ -106,8 +106,8 @@ def open_smtp(account: Account, password: str) -> smtplib.SMTP:
         ValueError: If the account has no IMAP settings.
         smtplib.SMTPException: If the login is rejected.
     """
-    settings = _require_settings(account)
-    connection = smtplib.SMTP(settings.smtp_host, settings.smtp_port)
+    settings: ImapSettings = _require_settings(account)
+    connection: smtplib.SMTP = smtplib.SMTP(settings.smtp_host, settings.smtp_port)
     connection.starttls()
     connection.login(settings.username, password)
     return connection
@@ -166,7 +166,7 @@ def _quote_folder(name: str) -> str:
     Returns:
         The name wrapped in double quotes with quotes and backslashes escaped.
     """
-    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    escaped: str = name.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 
@@ -270,14 +270,16 @@ class ImapProvider:
             The advertised folder name, or None.
         """
         _, lines = self._run(lambda connection: connection.list('""', "*"))
-        wanted = _SPECIAL_USE_ATTRIBUTES[role]
+        wanted: str = _SPECIAL_USE_ATTRIBUTES[role]
         for line in lines:
             if not isinstance(line, bytes):
                 continue
-            match = _LIST_PATTERN.match(line.decode("utf-8", errors="replace"))
+            match: re.Match[str] | None = _LIST_PATTERN.match(
+                line.decode("utf-8", errors="replace")
+            )
             if match is None:
                 continue
-            attributes = {attribute.lower() for attribute in match.group(1).split()}
+            attributes: set[str | Any] = {attribute.lower() for attribute in match.group(1).split()}
             if wanted in attributes:
                 return _unquote_folder(match.group(2))
         return None
@@ -292,7 +294,7 @@ class ImapProvider:
         Returns:
             The mails, newest first.
         """
-        cutoff = self._now() - timedelta(hours=lookback_hours)
+        cutoff: datetime = self._now() - timedelta(hours=lookback_hours)
         with self._lock:
             return self._run(lambda connection: self._fetch_inbox(connection, cutoff, max_results))
 
@@ -311,13 +313,15 @@ class ImapProvider:
         """
         connection.select("INBOX", readonly=True)
         _, validity_values = connection.response("UIDVALIDITY")
-        uidvalidity = validity_values[0].decode() if validity_values and validity_values[0] else "0"
+        uidvalidity: Any | str = (
+            validity_values[0].decode() if validity_values and validity_values[0] else "0"
+        )
         _, search_data = connection.uid("SEARCH", None, "SINCE", imap_date(cutoff.date()))
-        uids = sorted(int(token) for token in (search_data[0] or b"").split())
+        uids: list[int] = sorted(int(token) for token in (search_data[0] or b"").split())
         mails: list[MailItem] = []
         for uid in uids[-max_results:] if max_results > 0 else []:
             _, fetch_data = connection.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")
-            mail = self._parse_fetch(fetch_data, f"{uidvalidity}.{uid}")
+            mail: MailItem | None = self._parse_fetch(fetch_data, f"{uidvalidity}.{uid}")
             if mail is not None and mail.date >= cutoff:
                 mails.append(mail)
         mails.sort(key=lambda item: item.date, reverse=True)
@@ -335,8 +339,10 @@ class ImapProvider:
         """
         for part in fetch_data:
             if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], bytes):
-                flag_match = _FLAGS_PATTERN.search(part[0])
-                flags = flag_match.group(1).decode().split() if flag_match else []
+                flag_match: re.Match[bytes] | None = _FLAGS_PATTERN.search(part[0])
+                flags: list[str] | Any | list[str | Any] = (
+                    flag_match.group(1).decode().split() if flag_match else []
+                )
                 return self._build_mail(part[1], native_id, flags)
         return None
 
@@ -351,15 +357,15 @@ class ImapProvider:
         Returns:
             The normalized mail.
         """
-        message = email.message_from_bytes(raw, policy=email.policy.default)
+        message: EmailMessage = email.message_from_bytes(raw, policy=email.policy.default)
         from_name, from_address = normalize_address(str(message.get("From", "")))
-        to_addresses = _address_list(message, "To")
-        body = self._extract_body(message)
-        unsubscribe = parse_list_unsubscribe(
+        to_addresses: list[str] = _address_list(message, "To")
+        body: str = self._extract_body(message)
+        unsubscribe: UnsubscribeInfo | None = parse_list_unsubscribe(
             _header_text(message, "List-Unsubscribe"),
             _header_text(message, "List-Unsubscribe-Post"),
         )
-        message_id = _header_text(message, "Message-ID")
+        message_id: str | None = _header_text(message, "Message-ID")
         return MailItem(
             id=make_mail_id(self.account.id, native_id),
             account_id=self.account.id,
@@ -394,7 +400,7 @@ class ImapProvider:
             The sent time, or the current time when the header is missing or invalid.
         """
         try:
-            moment = parsedate_to_datetime(str(message.get("Date", "")))
+            moment: datetime = parsedate_to_datetime(str(message.get("Date", "")))
         except (TypeError, ValueError):
             return self._now()
         return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
@@ -408,14 +414,14 @@ class ImapProvider:
         Returns:
             The body text truncated to the body limit.
         """
-        part = message.get_body(preferencelist=("plain", "html"))
+        part: MIMEPart | None = message.get_body(preferencelist=("plain", "html"))
         if part is None:
             return ""
         try:
-            content = part.get_content()
+            content: str = part.get_content()
         except (LookupError, ValueError):
             return ""
-        text = html_to_text(content) if part.get_content_subtype() == "html" else content
+        text: str | Any = html_to_text(content) if part.get_content_subtype() == "html" else content
         return text[: self.body_limit]
 
     def has_sent_to(self, address: str) -> bool:
@@ -436,10 +442,12 @@ class ImapProvider:
             return True
         if self.store.get_sent_cache(address):
             return True
-        sent_folder = self.resolve_folder("sent")
+        sent_folder: str | None = self.resolve_folder("sent")
         if sent_folder is None:
             return True
-        found = self._run(lambda connection: self._search_sent(connection, sent_folder, address))
+        found: bool = self._run(
+            lambda connection: self._search_sent(connection, sent_folder, address)
+        )
         if found:
             self.store.set_sent_cache(address, True)
         return found
@@ -494,7 +502,7 @@ class ImapProvider:
         """
         expected_validity, _, uid = mail.native_id.partition(".")
         with self._lock:
-            current_validity = self._run(self._select_inbox_for_write)
+            current_validity: str = self._run(self._select_inbox_for_write)
             if not uid or current_validity != expected_validity:
                 self.store.log_action(
                     mail.id,
@@ -543,7 +551,7 @@ class ImapProvider:
         """
         with self._lock:
             try:
-                uid = self._uid_for_write(mail, action)
+                uid: str | None = self._uid_for_write(mail, action)
                 if uid is None:
                     return False
                 status, detail = self._run(lambda connection: operation(connection, uid))
@@ -642,7 +650,7 @@ class ImapProvider:
         Returns:
             True on success, False on failure.
         """
-        folder = self.resolve_folder("trash")
+        folder: str | None = self.resolve_folder("trash")
         return self._mutate(
             mail,
             "trash",
@@ -658,7 +666,7 @@ class ImapProvider:
         Returns:
             True on success, False when skipped or failed.
         """
-        folder = self.resolve_folder("archive")
+        folder: str | None = self.resolve_folder("archive")
         if folder is None:
             self.store.log_action(mail.id, "archive", "skipped", "no archive folder")
             return False
@@ -697,7 +705,7 @@ class ImapProvider:
             True when an unsubscribe method succeeded, False when skipped or failed.
         """
         try:
-            outcome = run_unsubscribe(
+            outcome: UnsubscribeOutcome = run_unsubscribe(
                 mail.list_unsubscribe,
                 self.http,
                 self._send_smtp,
@@ -731,12 +739,12 @@ class ImapProvider:
         Returns:
             The Message-ID of the draft, or None on failure.
         """
-        folder = self.resolve_folder("drafts")
+        folder: str | None = self.resolve_folder("drafts")
         if folder is None:
             self.store.log_action(reply_to.id, "create_draft", "failed", "no drafts folder")
             return None
-        message = build_reply_message(reply_to, body, self.account.address)
-        message_id = make_msgid()
+        message: EmailMessage = build_reply_message(reply_to, body, self.account.address)
+        message_id: str = make_msgid()
         message["Message-ID"] = message_id
         try:
             _require_ok(
@@ -784,10 +792,10 @@ def _header_text(message: Message, name: str) -> str | None:
     Returns:
         The stripped header value, or None when absent or empty.
     """
-    value = message.get(name)
+    value: str | None = message.get(name)
     if value is None:
         return None
-    text = str(value).strip()
+    text: str = str(value).strip()
     return text or None
 
 
@@ -801,7 +809,7 @@ def _address_list(message: Message, name: str) -> list[str]:
     Returns:
         The non-empty lowercase addresses.
     """
-    values = [str(value) for value in message.get_all(name, [])]
+    values: list[str] = [str(value) for value in message.get_all(name, [])]
     return [address.lower() for _, address in getaddresses(values) if address]
 
 
@@ -817,10 +825,10 @@ def _thread_id(message: Message, message_id: str | None, native_id: str) -> str:
         The first References id, else In-Reply-To, else the own Message-ID,
         else the native id.
     """
-    references = _header_text(message, "References")
+    references: str | None = _header_text(message, "References")
     if references and references.split():
         return references.split()[0]
-    in_reply_to = _header_text(message, "In-Reply-To")
+    in_reply_to: str | None = _header_text(message, "In-Reply-To")
     if in_reply_to:
         return in_reply_to
     return message_id or native_id

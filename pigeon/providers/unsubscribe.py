@@ -29,7 +29,7 @@ class UnsubscribeOutcome:
 
 
 def run_unsubscribe(
-    info: UnsubscribeInfo | None,
+    unsubscribe_info: UnsubscribeInfo | None,
     http: httpx.Client,
     send_message: Callable[[EmailMessage], None],
     allow_get: bool,
@@ -41,7 +41,7 @@ def run_unsubscribe(
     last one only when allowed.
 
     Args:
-        info: Parsed List-Unsubscribe targets of the mail, if any.
+        unsubscribe_info: Parsed List-Unsubscribe targets of the mail, if any.
         http: HTTP client for the one-click and GET methods.
         send_message: Sends the mailto message through the account's transport.
         allow_get: Whether a plain https GET is permitted.
@@ -56,26 +56,26 @@ def run_unsubscribe(
         email.errors.HeaderParseError: If the message headers are invalid.
         Exception: Whatever ``send_message`` raises.
     """
-    if info and info.one_click and info.https_url:
-        response = http.post(
-            info.https_url,
+    if unsubscribe_info and unsubscribe_info.one_click and unsubscribe_info.https_url:
+        response: httpx.Response = http.post(
+            unsubscribe_info.https_url,
             data={"List-Unsubscribe": "One-Click"},
             timeout=UNSUBSCRIBE_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         return UnsubscribeOutcome(method="one-click")
-    if info and info.mailto:
-        send_message(build_unsubscribe_message(info.mailto, from_address))
+    if unsubscribe_info and unsubscribe_info.mailto:
+        send_message(build_unsubscribe_message(unsubscribe_info.mailto, from_address))
         return UnsubscribeOutcome(method="mailto")
-    if info and info.https_url and allow_get:
+    if unsubscribe_info and unsubscribe_info.https_url and allow_get:
         response = http.get(
-            info.https_url, timeout=UNSUBSCRIBE_TIMEOUT_SECONDS, follow_redirects=True
+            unsubscribe_info.https_url, timeout=UNSUBSCRIBE_TIMEOUT_SECONDS, follow_redirects=True
         )
         response.raise_for_status()
         return UnsubscribeOutcome(method="get")
-    if not info:
-        reason = "no List-Unsubscribe header"
-    elif info.https_url:
+    if not unsubscribe_info:
+        reason: str = "no List-Unsubscribe header"
+    elif unsubscribe_info.https_url:
         reason = "only a plain https link, which requires approval (allow_get)"
     else:
         reason = "no usable unsubscribe method"

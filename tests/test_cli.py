@@ -153,7 +153,7 @@ def test_cli_add_gmail_registers_profile_address(
         fake_gmail_signin: Fake sign-in that reports `me@example.com`.
     """
     cli.main(["accounts", "add", "gmail", "work", "--name", "Work"])
-    accounts = AccountRegistry(environment.accounts_path).load()
+    accounts: list[Account] = AccountRegistry(environment.accounts_path).load()
     assert [(account.id, account.address, account.display_name) for account in accounts] == [
         ("work", "me@example.com", "Work")
     ]
@@ -192,7 +192,7 @@ def test_cli_add_imap_checks_login_and_stores_password(
         environment: Settings pointing at the temporary directory.
         keyring_entries: Fake keyring.
     """
-    connection = FakeImapConnection()
+    connection: FakeImapConnection = FakeImapConnection()
     logins: list[tuple[str, str]] = []
 
     def fake_open_imap(account: Account, password: str) -> FakeImapConnection:
@@ -227,7 +227,7 @@ def test_cli_add_imap_checks_login_and_stores_password(
     assert logins == [("home", "app-password")]
     assert connection.logged_out
     assert keyring_entries == {"home": "app-password"}
-    account = AccountRegistry(environment.accounts_path).get("home")
+    account: Account | None = AccountRegistry(environment.accounts_path).get("home")
     assert account is not None
     assert account.imap is not None
     assert (account.address, account.imap.username, account.imap.smtp_port) == (
@@ -247,7 +247,7 @@ def test_cli_remove_deletes_token_and_keeps_mails(
         fake_gmail_signin: Fake sign-in that reports `me@example.com`.
     """
     cli.main(["accounts", "add", "gmail", "work"])
-    store = Store(environment.db_path)
+    store: Store = Store(environment.db_path)
     store.upsert_mail(make_mail("work:m1"))
     cli.main(["accounts", "remove", "work"])
     assert AccountRegistry(environment.accounts_path).load() == []
@@ -313,9 +313,9 @@ def test_cli_approve_prints_auth_required(
     """
     cli.main(["accounts", "add", "gmail", "work"])
     (environment.tokens_dir / "work.json").unlink()
-    store = Store(environment.db_path)
+    store: Store = Store(environment.db_path)
     store.upsert_mail(make_mail("work:m1"))
-    approval_id = store.add_approval("work:m1", "delete", ["ad"])
+    approval_id: int = store.add_approval("work:m1", "delete", ["ad"])
     with pytest.raises(SystemExit) as raised:
         cli.main(["approve", str(approval_id), "--yes"])
     assert raised.value.code == "run `pigeon accounts auth work` first"

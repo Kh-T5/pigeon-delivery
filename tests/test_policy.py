@@ -1,3 +1,5 @@
+"""Tests for the unsubscribe policy."""
+
 from datetime import UTC, datetime
 
 import pytest
@@ -8,30 +10,58 @@ from pigeon.swarm.schema import Category, Decision, MailItem, Signals, Unsubscri
 T = 0.9
 
 
-def make_mail(unsub: UnsubscribeInfo | None | str = "default", sent: bool = False) -> MailItem:
+def make_mail(
+    unsubscribe_info: UnsubscribeInfo | None | str = "default", sent: bool = False
+) -> MailItem:
     """Build a mail with the given unsubscribe info.
 
     Args:
-        unsub: Unsubscribe info, None for none, or "default" for a one-click https link.
+        unsubscribe_info: Unsubscribe info, None for none, or "default" for a one-click https link.
         sent: Whether the user has written to the sender.
 
     Returns:
         The mail item.
     """
-    if unsub == "default":
-        unsub = UnsubscribeInfo(https_url="https://x.test/u", one_click=True)
+    if unsubscribe_info == "default":
+        unsubscribe_info = UnsubscribeInfo(https_url="https://x.test/u", one_click=True)
     return MailItem(
-        id="work:m1", account_id="work", native_id="m1", thread_id="t1", from_name="Shop", from_addr="shop@x.test",
-        to=["me@x.test"], cc=[], subject="Sale", date=datetime(2026, 1, 1, tzinfo=UTC),
-        snippet="", body="", labels=[], list_unsubscribe=unsub,
+        id="work:m1",
+        account_id="work",
+        native_id="m1",
+        thread_id="t1",
+        from_name="Shop",
+        from_addr="shop@x.test",
+        to=["me@x.test"],
+        cc=[],
+        subject="Sale",
+        date=datetime(2026, 1, 1, tzinfo=UTC),
+        snippet="",
+        body="",
+        labels=[],
+        list_unsubscribe=unsubscribe_info,
         signals=Signals(
-            user_has_sent_to_sender=sent, user_in_to=True, thread_started_by_user=False,
-            has_list_unsubscribe=unsub is not None, one_click=bool(unsub and unsub.one_click),
+            user_has_sent_to_sender=sent,
+            user_in_to=True,
+            thread_started_by_user=False,
+            has_list_unsubscribe=unsubscribe_info is not None,
+            one_click=bool(unsubscribe_info and unsubscribe_info.one_click),
         ),
     )
 
 
-def make_decision(category=Category.ad, triage=0.95, verifier=0.93) -> Decision:
+def make_decision(
+    category: Category = Category.ad, triage: float = 0.95, verifier: float = 0.93
+) -> Decision:
+    """Build a decision with the given category and ad confidences.
+
+    Args:
+        category: The decision category.
+        triage: The triage ad confidence.
+        verifier: The verifier ad confidence.
+
+    Returns:
+        The decision.
+    """
     return Decision(
         mail_id="work:m1", category=category, priority=10, flag_today=False, needs_reply=False,
         priority_reason="", summary="", triage_ad_confidence=triage,

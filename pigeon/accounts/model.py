@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from pigeon.swarm.schema import ACCOUNT_ID_PATTERN
 
-ProviderKind = Literal["gmail", "imap"]
+type ProviderKind = Literal["gmail", "imap"]
 
 
 class ImapSettings(BaseModel):

@@ -122,4 +122,4 @@ class MailProvider(Protocol):
         ...
 
 
-ProviderSet = dict[str, MailProvider]
+type ProviderSet = dict[str, MailProvider]

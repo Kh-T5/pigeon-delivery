@@ -38,7 +38,7 @@ class GmailProvider:
             body_limit: Maximum number of body characters kept per mail.
         """
         self.account = account
-        lock = threading.RLock()
+        lock: threading.RLock = threading.RLock()
         self._fetcher = GmailFetcher(
             service, store, account.id, account.address, body_limit, lock=lock
         )
@@ -133,5 +133,7 @@ class GmailProvider:
         Returns:
             The Gmail draft id, or None on failure.
         """
-        thread_id = reply_to.thread_id if reply_to.account_id == self.account.id else None
+        thread_id: str | None = (
+            reply_to.thread_id if reply_to.account_id == self.account.id else None
+        )
         return self._actions.create_draft(reply_to, body, self.account.address, thread_id)

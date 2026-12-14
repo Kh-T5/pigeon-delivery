@@ -15,6 +15,7 @@ from pigeon.accounts.model import Account
 from pigeon.providers.base import MailProvider
 from pigeon.providers.gmail import GmailProvider
 from pigeon.store import Store
+from pigeon.swarm.schema import MailItem
 from tests.test_store import make_mail
 
 
@@ -65,7 +66,7 @@ class FakeGmail:
         Returns:
             An object with list, create, modify, send and trash methods.
         """
-        methods = ("list", "create", "modify", "send", "trash")
+        methods: tuple[str, str, str, str, str] = ("list", "create", "modify", "send", "trash")
         return types.SimpleNamespace(
             **{name: self._recorder(f"{namespace}.{name}") for name in methods}
         )
@@ -158,8 +159,10 @@ def provider(tmp_path: Any, service: FakeGmail) -> GmailProvider:
     Returns:
         The provider.
     """
-    account = Account(id="work", provider="gmail", address="Me@Work.com")
-    http = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+    account: Account = Account(id="work", provider="gmail", address="Me@Work.com")
+    http: httpx.Client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    )
     return GmailProvider(account, service, Store(tmp_path / "p.db"), http, 2000)
 
 
@@ -172,7 +175,7 @@ def _draft_message(service: FakeGmail) -> email.message.Message:
     Returns:
         The parsed draft message.
     """
-    raw = service.named("drafts.create")[0]["body"]["message"]["raw"]
+    raw: str = service.named("drafts.create")[0]["body"]["message"]["raw"]
     return email.message_from_bytes(base64.urlsafe_b64decode(raw))
 
 
@@ -201,7 +204,7 @@ def test_fetch_recent_leaves_sent_signal_false(
         None.
     """
     assert provider.fetch_recent(24, 5) == []
-    queries = [arguments.get("q", "") for arguments in service.named("messages.list")]
+    queries: list[Any] = [arguments.get("q", "") for arguments in service.named("messages.list")]
     assert queries and not any("in:sent" in query for query in queries)
 
 
@@ -217,7 +220,7 @@ def test_create_draft_same_account_uses_thread_id(
     Returns:
         None.
     """
-    mail = make_mail("work:m1")
+    mail: MailItem = make_mail("work:m1")
     assert provider.create_draft(mail, "Sure") == "draft1"
     assert service.named("drafts.create")[0]["body"]["message"]["threadId"] == mail.thread_id
     assert _draft_message(service)["From"] == "me@work.com"
@@ -235,7 +238,7 @@ def test_create_draft_other_account_omits_thread_id(
     Returns:
         None.
     """
-    mail = make_mail("home:m1")
+    mail: MailItem = make_mail("home:m1")
     assert provider.create_draft(mail, "Sure") == "draft1"
     assert "threadId" not in service.named("drafts.create")[0]["body"]["message"]
     assert _draft_message(service)["In-Reply-To"] == mail.message_id_header
@@ -252,5 +255,5 @@ def test_prepare_creates_pigeon_labels(provider: GmailProvider, service: FakeGma
         None.
     """
     provider.prepare()
-    created = [arguments["body"]["name"] for arguments in service.named("labels.create")]
+    created: list[Any] = [arguments["body"]["name"] for arguments in service.named("labels.create")]
     assert "Pigeon/Important" in created and "Pigeon/Unsubscribed" in created

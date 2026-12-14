@@ -39,16 +39,26 @@ def make_imap_settings() -> ImapSettings:
 
 
 def test_registry_missing_file_is_empty(tmp_path: Path) -> None:
-    """A missing registry file loads as an empty list."""
+    """A missing registry file loads as an empty list.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
     assert AccountRegistry(tmp_path / "accounts.json").load() == []
 
 
 def test_registry_add_then_load_round_trip(tmp_path: Path) -> None:
-    """Added accounts load back identically and the file is mode 0600."""
-    path = tmp_path / "accounts.json"
-    registry = AccountRegistry(path)
-    gmail = make_gmail()
-    home = Account(id="home", provider="imap", address="a@icloud.com", imap=make_imap_settings())
+    """Added accounts load back identically and the file is mode 0600.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    path: Path = tmp_path / "accounts.json"
+    registry: AccountRegistry = AccountRegistry(path)
+    gmail: Account = make_gmail()
+    home: Account = Account(
+        id="home", provider="imap", address="a@icloud.com", imap=make_imap_settings()
+    )
     registry.add(gmail)
     registry.add(home)
     assert registry.load() == [gmail, home]
@@ -58,35 +68,51 @@ def test_registry_add_then_load_round_trip(tmp_path: Path) -> None:
 
 
 def test_registry_rejects_duplicate_id(tmp_path: Path) -> None:
-    """Two accounts cannot share an id."""
-    registry = AccountRegistry(tmp_path / "accounts.json")
+    """Two accounts cannot share an id.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    registry: AccountRegistry = AccountRegistry(tmp_path / "accounts.json")
     registry.add(make_gmail())
     with pytest.raises(AccountRegistryError):
         registry.add(make_gmail(address="other@example.com"))
 
 
 def test_registry_rejects_duplicate_provider_address(tmp_path: Path) -> None:
-    """Two accounts cannot share a provider and address."""
-    registry = AccountRegistry(tmp_path / "accounts.json")
+    """Two accounts cannot share a provider and address.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    registry: AccountRegistry = AccountRegistry(tmp_path / "accounts.json")
     registry.add(make_gmail())
     with pytest.raises(AccountRegistryError):
         registry.add(make_gmail(account_id="second", address="ME@example.com"))
 
 
 def test_registry_remove_unknown_raises_key_error(tmp_path: Path) -> None:
-    """Removing an unknown id raises KeyError and removing a known id returns it."""
-    registry = AccountRegistry(tmp_path / "accounts.json")
+    """Removing an unknown id raises KeyError and removing a known id returns it.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    registry: AccountRegistry = AccountRegistry(tmp_path / "accounts.json")
     with pytest.raises(KeyError):
         registry.remove("nope")
-    gmail = make_gmail()
+    gmail: Account = make_gmail()
     registry.add(gmail)
     assert registry.remove("work") == gmail
     assert registry.load() == []
 
 
 def test_registry_invalid_json_raises_registry_error(tmp_path: Path) -> None:
-    """A corrupt registry file raises AccountRegistryError."""
-    path = tmp_path / "accounts.json"
+    """A corrupt registry file raises AccountRegistryError.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    path: Path = tmp_path / "accounts.json"
     path.write_text("{not json", encoding="utf-8")
     with pytest.raises(AccountRegistryError):
         AccountRegistry(path).load()
@@ -116,7 +142,11 @@ def test_account_id_pattern_rejected() -> None:
 
 
 def test_get_imap_password_missing_raises_auth_required(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing keyring entry raises AuthRequired naming the auth command."""
+    """A missing keyring entry raises AuthRequired naming the auth command.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(secrets.keyring, "get_password", lambda service, username: None)
     with pytest.raises(AuthRequired) as raised:
         secrets.get_imap_password("home")
@@ -124,7 +154,11 @@ def test_get_imap_password_missing_raises_auth_required(monkeypatch: pytest.Monk
 
 
 def test_set_imap_password_uses_pigeon_service(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Passwords are stored under service pigeon with the account id as username."""
+    """Passwords are stored under service pigeon with the account id as username.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     stored: dict[tuple[str, str], str] = {}
 
     def fake_set(service: str, username: str, password: str) -> None:
@@ -147,7 +181,11 @@ def test_set_imap_password_uses_pigeon_service(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_delete_imap_password_ignores_missing_entry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Deleting a missing entry does not raise."""
+    """Deleting a missing entry does not raise.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
 
     def fake_delete(service: str, username: str) -> None:
         """Simulate a missing keyring entry.

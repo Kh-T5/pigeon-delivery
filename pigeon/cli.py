@@ -206,13 +206,13 @@ def _accounts_list(registry: AccountRegistry) -> None:
         print(f"{account.id}  {account.provider}  {account.address}  {account.display_name}")
 
 
-def _accounts_add_gmail(args: argparse.Namespace, settings: Settings) -> None:
+def _accounts_add_gmail(arguments: argparse.Namespace, settings: Settings) -> None:
     """Sign in a Gmail account and register it under the address of its profile.
 
     On a registry error the new token file is deleted.
 
     Args:
-        args: Parsed arguments (`id`, `name`).
+        arguments: Parsed arguments (`id`, `name`).
         settings: Runtime settings.
 
     Returns:
@@ -223,26 +223,26 @@ def _accounts_add_gmail(args: argparse.Namespace, settings: Settings) -> None:
             refuses the account.
     """
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
-    _check_account_id(args.id)
-    if registry.get(args.id) is not None:
-        sys.exit(f"duplicate account id: {args.id}")
-    address: str = _authorize_gmail(settings, args.id)
+    _check_account_id(arguments.id)
+    if registry.get(arguments.id) is not None:
+        sys.exit(f"duplicate account id: {arguments.id}")
+    address: str = _authorize_gmail(settings, arguments.id)
     account: Account = Account(
-        id=args.id, provider="gmail", address=address, display_name=args.name
+        id=arguments.id, provider="gmail", address=address, display_name=arguments.name
     )
     try:
         registry.add(account)
     except AccountRegistryError as error:
-        gmail_token_path(settings, args.id).unlink(missing_ok=True)
+        gmail_token_path(settings, arguments.id).unlink(missing_ok=True)
         sys.exit(str(error))
     print(f"Added gmail account {account.id} ({account.address})")
 
 
-def _accounts_add_imap(args: argparse.Namespace, settings: Settings) -> None:
+def _accounts_add_imap(arguments: argparse.Namespace, settings: Settings) -> None:
     """Check the login of an IMAP account, store its password and register it.
 
     Args:
-        args: Parsed arguments (`id`, `address`, hosts, ports, `username`, `name`).
+        arguments: Parsed arguments (`id`, `address`, hosts, ports, `username`, `name`).
         settings: Runtime settings.
 
     Returns:
@@ -253,20 +253,20 @@ def _accounts_add_imap(args: argparse.Namespace, settings: Settings) -> None:
             registry refuses the account.
     """
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
-    _check_account_id(args.id)
-    if registry.get(args.id) is not None:
-        sys.exit(f"duplicate account id: {args.id}")
+    _check_account_id(arguments.id)
+    if registry.get(arguments.id) is not None:
+        sys.exit(f"duplicate account id: {arguments.id}")
     account: Account = Account(
-        id=args.id,
+        id=arguments.id,
         provider="imap",
-        address=args.address,
-        display_name=args.name,
+        address=arguments.address,
+        display_name=arguments.name,
         imap=ImapSettings(
-            imap_host=args.imap_host,
-            imap_port=args.imap_port,
-            smtp_host=args.smtp_host,
-            smtp_port=args.smtp_port,
-            username=args.username or args.address,
+            imap_host=arguments.imap_host,
+            imap_port=arguments.imap_port,
+            smtp_host=arguments.smtp_host,
+            smtp_port=arguments.smtp_port,
+            username=arguments.username or arguments.address,
         ),
     )
     password: str = _check_imap_password(account)
@@ -278,11 +278,11 @@ def _accounts_add_imap(args: argparse.Namespace, settings: Settings) -> None:
     print(f"Added imap account {account.id} ({account.address})")
 
 
-def _accounts_auth(args: argparse.Namespace, settings: Settings) -> None:
+def _accounts_auth(arguments: argparse.Namespace, settings: Settings) -> None:
     """Authorize a registered account again.
 
     Args:
-        args: Parsed arguments (`id`).
+        arguments: Parsed arguments (`id`).
         settings: Runtime settings.
 
     Returns:
@@ -292,7 +292,7 @@ def _accounts_auth(args: argparse.Namespace, settings: Settings) -> None:
         SystemExit: With a message when the account is unknown or the IMAP login fails.
     """
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
-    account: Account = _require_account(registry, args.id)
+    account: Account = _require_account(registry, arguments.id)
     if account.provider == "gmail":
         _authorize_gmail(settings, account.id)
     else:
@@ -300,11 +300,11 @@ def _accounts_auth(args: argparse.Namespace, settings: Settings) -> None:
     print(f"Authorized account {account.id}")
 
 
-def _accounts_remove(args: argparse.Namespace, settings: Settings) -> None:
+def _accounts_remove(arguments: argparse.Namespace, settings: Settings) -> None:
     """Unregister an account and delete its credentials. Stored mails stay.
 
     Args:
-        args: Parsed arguments (`id`).
+        arguments: Parsed arguments (`id`).
         settings: Runtime settings.
 
     Returns:
@@ -314,8 +314,8 @@ def _accounts_remove(args: argparse.Namespace, settings: Settings) -> None:
         SystemExit: With a message when the account is unknown.
     """
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
-    _require_account(registry, args.id)
-    account: Account = registry.remove(args.id)
+    _require_account(registry, arguments.id)
+    account: Account = registry.remove(arguments.id)
     if account.provider == "gmail":
         gmail_token_path(settings, account.id).unlink(missing_ok=True)
     else:
@@ -323,27 +323,27 @@ def _accounts_remove(args: argparse.Namespace, settings: Settings) -> None:
     print(f"Removed account {account.id}; its stored mails are kept")
 
 
-def _cmd_accounts(args: argparse.Namespace, settings: Settings) -> None:
+def _cmd_accounts(arguments: argparse.Namespace, settings: Settings) -> None:
     """Run one of the `accounts` subcommands.
 
     Args:
-        args: Parsed arguments (`accounts_command`, and `provider` for `add`).
+        arguments: Parsed arguments (`accounts_command`, and `provider` for `add`).
         settings: Runtime settings.
 
     Returns:
         None.
     """
-    match args.accounts_command:
+    match arguments.accounts_command:
         case "list":
             _accounts_list(AccountRegistry(settings.accounts_path))
-        case "add" if args.provider == "gmail":
-            _accounts_add_gmail(args, settings)
+        case "add" if arguments.provider == "gmail":
+            _accounts_add_gmail(arguments, settings)
         case "add":
-            _accounts_add_imap(args, settings)
+            _accounts_add_imap(arguments, settings)
         case "auth":
-            _accounts_auth(args, settings)
+            _accounts_auth(arguments, settings)
         case "remove":
-            _accounts_remove(args, settings)
+            _accounts_remove(arguments, settings)
 
 
 def _swarm(settings: Settings) -> SwarmRunner:
@@ -418,14 +418,14 @@ def _configure_progress_logging() -> None:
     logger.addHandler(handler)
 
 
-def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
+def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
     """Run the pipeline once, then print the summary and exit with `run_exit_code`.
 
     With `--fixture` the mails come from a JSON file, nothing touches a mailbox and the run
     is a dry run on an in-memory store.
 
     Args:
-        args: Parsed arguments (`fixture`, `dry_run`).
+        arguments: Parsed arguments (`fixture`, `dry_run`).
         settings: Runtime settings.
 
     Returns:
@@ -439,9 +439,9 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
 
     _configure_progress_logging()
 
-    if args.fixture:
+    if arguments.fixture:
         fixture_mails: list[MailItem] = [
-            MailItem.model_validate(entry) for entry in json.loads(args.fixture.read_text())
+            MailItem.model_validate(entry) for entry in json.loads(arguments.fixture.read_text())
         ]
         fixture_summary: RunSummary = run_pipeline(
             settings=settings,
@@ -471,7 +471,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
             swarm=_swarm(settings),
             store=store,
             providers=providers,
-            dry_run=args.dry_run,
+            dry_run=arguments.dry_run,
         )
     except RunInProgress as error:
         sys.exit(str(error))
@@ -480,12 +480,12 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _cmd_approve(
-    args: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
+    arguments: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
 ) -> None:
     """List the pending approvals, or approve or reject one.
 
     Args:
-        args: Parsed arguments (`list_`, `id`, `yes`, `no`).
+        arguments: Parsed arguments (`list_`, `id`, `yes`, `no`).
         settings: Runtime settings.
         parser: The argument parser, used to report a usage error.
 
@@ -496,7 +496,7 @@ def _cmd_approve(
         SystemExit: With a message when the approval is unknown or not pending.
     """
     store: Store = Store(settings.db_path)
-    if args.list_:
+    if arguments.list_:
         pending: list[Approval] = store.list_approvals()
         if not pending:
             print("No pending approvals.")
@@ -507,7 +507,7 @@ def _cmd_approve(
             for reason in approval.reasons:
                 print(f"      - {reason}")
         return
-    if args.id is None or not (args.yes or args.no):
+    if arguments.id is None or not (arguments.yes or arguments.no):
         parser.error("approve needs --list, or an ID with --yes or --no")
 
     from pigeon.pipeline import resolve_approval
@@ -534,17 +534,17 @@ def _cmd_approve(
         return build_provider(account, settings, store, http)
 
     try:
-        result: Approval = resolve_approval(store, provider_for, args.id, args.yes)
+        result: Approval = resolve_approval(store, provider_for, arguments.id, arguments.yes)
     except (KeyError, ValueError) as error:
         sys.exit(str(error.args[0]) if error.args else str(error))
     print(f"approval {result.id}: {result.status}")
 
 
-def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
+def _cmd_serve(arguments: argparse.Namespace, settings: Settings) -> None:
     """Start the API server on localhost.
 
     Args:
-        args: Parsed arguments (`port`).
+        arguments: Parsed arguments (`port`).
         settings: Runtime settings.
 
     Returns:
@@ -554,7 +554,7 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
 
     from pigeon.api import build_deps, create_app
 
-    uvicorn.run(create_app(build_deps(settings)), host="127.0.0.1", port=args.port)
+    uvicorn.run(create_app(build_deps(settings)), host="127.0.0.1", port=arguments.port)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -571,31 +571,31 @@ def main(argv: list[str] | None = None) -> None:
             command.
     """
     parser: argparse.ArgumentParser = _parser()
-    args: argparse.Namespace = parser.parse_args(argv)
+    arguments: argparse.Namespace = parser.parse_args(argv)
     settings: Settings = Settings.from_env()
 
     try:
-        _dispatch(args, settings, parser)
+        _dispatch(arguments, settings, parser)
     except (AuthRequired, AccountRegistryError) as error:
         sys.exit(str(error))
 
 
 def _dispatch(
-    args: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
+    arguments: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
 ) -> None:
     """Run the subcommand named in the parsed arguments.
 
     Args:
-        args: Parsed arguments.
+        arguments: Parsed arguments.
         settings: Runtime settings.
         parser: The argument parser, used to report a usage error.
 
     Returns:
         None.
     """
-    match args.command:
+    match arguments.command:
         case "accounts":
-            _cmd_accounts(args, settings)
+            _cmd_accounts(arguments, settings)
         case "provision":
             import anthropic
 
@@ -607,11 +607,11 @@ def _dispatch(
                 f"(coordinator {agent_ids.coordinator_id})"
             )
         case "run":
-            _cmd_run(args, settings)
+            _cmd_run(arguments, settings)
         case "approve":
-            _cmd_approve(args, settings, parser)
+            _cmd_approve(arguments, settings, parser)
         case "serve":
-            _cmd_serve(args, settings)
+            _cmd_serve(arguments, settings)
 
 
 if __name__ == "__main__":

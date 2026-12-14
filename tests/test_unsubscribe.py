@@ -5,7 +5,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
-from pigeon.providers.unsubscribe import run_unsubscribe
+from pigeon.providers.unsubscribe import UnsubscribeOutcome, run_unsubscribe
 from pigeon.swarm.schema import UnsubscribeInfo
 
 
@@ -42,8 +42,10 @@ def test_run_unsubscribe_one_click_posts_form() -> None:
     """
     requests: list[httpx.Request] = []
     sent: list[EmailMessage] = []
-    info = UnsubscribeInfo(https_url="https://x/u", one_click=True)
-    outcome = run_unsubscribe(info, make_client(requests), sent.append, allow_get=False)
+    unsubscribe_info: UnsubscribeInfo = UnsubscribeInfo(https_url="https://x/u", one_click=True)
+    outcome: UnsubscribeOutcome = run_unsubscribe(
+        unsubscribe_info, make_client(requests), sent.append, allow_get=False
+    )
     assert outcome.method == "one-click"
     assert requests[0].method == "POST"
     assert parse_qs(requests[0].content.decode()) == {"List-Unsubscribe": ["One-Click"]}
@@ -58,9 +60,13 @@ def test_run_unsubscribe_mailto_calls_send_message_once() -> None:
     """
     requests: list[httpx.Request] = []
     sent: list[EmailMessage] = []
-    info = UnsubscribeInfo(mailto="mailto:u@x.com")
-    outcome = run_unsubscribe(
-        info, make_client(requests), sent.append, allow_get=False, from_address="me@example.com"
+    unsubscribe_info: UnsubscribeInfo = UnsubscribeInfo(mailto="mailto:u@x.com")
+    outcome: UnsubscribeOutcome = run_unsubscribe(
+        unsubscribe_info,
+        make_client(requests),
+        sent.append,
+        allow_get=False,
+        from_address="me@example.com",
     )
     assert outcome.method == "mailto"
     assert len(sent) == 1 and sent[0]["To"] == "u@x.com" and sent[0]["From"] == "me@example.com"
@@ -74,8 +80,10 @@ def test_run_unsubscribe_plain_https_needs_allow_get() -> None:
         None.
     """
     requests: list[httpx.Request] = []
-    info = UnsubscribeInfo(https_url="https://x/u", one_click=False)
-    outcome = run_unsubscribe(info, make_client(requests), lambda message: None, allow_get=False)
+    unsubscribe_info: UnsubscribeInfo = UnsubscribeInfo(https_url="https://x/u", one_click=False)
+    outcome: UnsubscribeOutcome = run_unsubscribe(
+        unsubscribe_info, make_client(requests), lambda message: None, allow_get=False
+    )
     assert outcome.method is None
     assert outcome.skip_reason == "only a plain https link, which requires approval (allow_get)"
     assert requests == []
@@ -87,7 +95,9 @@ def test_run_unsubscribe_without_header_skips() -> None:
     Returns:
         None.
     """
-    outcome = run_unsubscribe(None, make_client([]), lambda message: None, allow_get=True)
+    outcome: UnsubscribeOutcome = run_unsubscribe(
+        None, make_client([]), lambda message: None, allow_get=True
+    )
     assert outcome.method is None
     assert outcome.skip_reason == "no List-Unsubscribe header"
 
@@ -99,7 +109,9 @@ def test_run_unsubscribe_get_when_allowed() -> None:
         None.
     """
     requests: list[httpx.Request] = []
-    info = UnsubscribeInfo(https_url="https://x/u", one_click=False)
-    outcome = run_unsubscribe(info, make_client(requests), lambda message: None, allow_get=True)
+    unsubscribe_info: UnsubscribeInfo = UnsubscribeInfo(https_url="https://x/u", one_click=False)
+    outcome: UnsubscribeOutcome = run_unsubscribe(
+        unsubscribe_info, make_client(requests), lambda message: None, allow_get=True
+    )
     assert outcome.method == "get"
     assert requests[0].method == "GET"

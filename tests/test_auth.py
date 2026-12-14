@@ -67,11 +67,11 @@ def no_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     Args:
         monkeypatch: Pytest fixture used to replace the OAuth functions.
     """
-    monkeypatch.setattr(auth, "build", lambda *args, **kwargs: "service")
+    monkeypatch.setattr(auth, "build", lambda *arguments, **keyword_arguments: "service")
     monkeypatch.setattr(
         auth.InstalledAppFlow,
         "from_client_secrets_file",
-        lambda *args, **kwargs: pytest.fail("interactive flow must not start"),
+        lambda *arguments, **keyword_arguments: pytest.fail("interactive flow must not start"),
     )
 
 
@@ -83,7 +83,9 @@ def use_credentials(monkeypatch: pytest.MonkeyPatch, credentials: FakeCredential
         credentials: Credentials to return.
     """
     monkeypatch.setattr(
-        auth.Credentials, "from_authorized_user_file", lambda *args, **kwargs: credentials
+        auth.Credentials,
+        "from_authorized_user_file",
+        lambda *arguments, **keyword_arguments: credentials,
     )
 
 
@@ -97,7 +99,7 @@ def make_token(tmp_path: Path, exists: bool = True) -> Path:
     Returns:
         The token path.
     """
-    path = tmp_path / "tokens" / "work.json"
+    path: Path = tmp_path / "tokens" / "work.json"
     if exists:
         path.parent.mkdir()
         path.write_text("{}")
@@ -156,7 +158,7 @@ def test_noninteractive_refresh_ok_saves_token(
         no_flow: Fixture that forbids the interactive flow.
     """
     use_credentials(monkeypatch, FakeCredentials())
-    token_path = make_token(tmp_path)
+    token_path: Path = make_token(tmp_path)
     assert auth.get_service(tmp_path / "credentials.json", token_path, "work") == "service"
     assert token_path.read_text() == '{"token": "t"}'
 
@@ -170,11 +172,15 @@ def test_interactive_runs_flow_and_creates_private_directory(
         tmp_path: Pytest temporary directory.
         monkeypatch: Pytest fixture used to replace the OAuth functions.
     """
-    monkeypatch.setattr(auth, "build", lambda *args, **kwargs: "service")
-    flow = SimpleNamespace(run_local_server=lambda port: FakeCredentials(valid=True))
-    monkeypatch.setattr(auth.InstalledAppFlow, "from_client_secrets_file", lambda *args: flow)
-    token_path = make_token(tmp_path, False)
-    result = auth.get_service(tmp_path / "credentials.json", token_path, "work", interactive=True)
+    monkeypatch.setattr(auth, "build", lambda *arguments, **keyword_arguments: "service")
+    flow: SimpleNamespace = SimpleNamespace(
+        run_local_server=lambda port: FakeCredentials(valid=True)
+    )
+    monkeypatch.setattr(auth.InstalledAppFlow, "from_client_secrets_file", lambda *arguments: flow)
+    token_path: Path = make_token(tmp_path, False)
+    result: Any = auth.get_service(
+        tmp_path / "credentials.json", token_path, "work", interactive=True
+    )
     assert result == "service"
     assert token_path.read_text() == '{"token": "t"}'
     assert stat.S_IMODE(token_path.parent.stat().st_mode) == 0o700
@@ -186,7 +192,7 @@ def test_token_written_0600(tmp_path: Path) -> None:
     Args:
         tmp_path: Pytest temporary directory.
     """
-    path = tmp_path / "token.json"
+    path: Path = tmp_path / "token.json"
     path.write_text("old")
     os.chmod(path, 0o644)
     auth.write_token(path, "secret")
@@ -196,8 +202,8 @@ def test_token_written_0600(tmp_path: Path) -> None:
 
 def test_fetch_profile_address_is_lowercased() -> None:
     """The profile address is returned in lowercase."""
-    profile = {"emailAddress": "Me@Example.com"}
-    execute = SimpleNamespace(execute=lambda: profile)
-    users = SimpleNamespace(getProfile=lambda userId: execute)
-    service = SimpleNamespace(users=lambda: users)
+    profile: dict[str, str] = {"emailAddress": "Me@Example.com"}
+    execute: SimpleNamespace = SimpleNamespace(execute=lambda: profile)
+    users: SimpleNamespace = SimpleNamespace(getProfile=lambda userId: execute)
+    service: SimpleNamespace = SimpleNamespace(users=lambda: users)
     assert auth.fetch_profile_address(service) == "me@example.com"

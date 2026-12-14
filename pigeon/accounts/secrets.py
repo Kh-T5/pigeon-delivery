@@ -7,7 +7,7 @@ from keyring.errors import PasswordDeleteError
 
 from pigeon.accounts.errors import AuthRequired
 
-KEYRING_SERVICE = "pigeon"
+KEYRING_SERVICE: str = "pigeon"
 
 
 def get_imap_password(account_id: str) -> str:

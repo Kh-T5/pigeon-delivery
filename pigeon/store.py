@@ -174,19 +174,19 @@ def _locked(method: Callable[..., Any]) -> Callable[..., Any]:
     """
 
     @wraps(method)
-    def wrapper(self: "Store", *args: Any, **kwargs: Any) -> Any:
+    def wrapper(self: "Store", *arguments: Any, **keyword_arguments: Any) -> Any:
         """Run the wrapped method under the store lock.
 
         Args:
             self: The store instance.
-            *args: Positional arguments of the wrapped method.
-            **kwargs: Keyword arguments of the wrapped method.
+            *arguments: Positional arguments of the wrapped method.
+            **keyword_arguments: Keyword arguments of the wrapped method.
 
         Returns:
             Whatever the wrapped method returns.
         """
         with self._lock:
-            return method(self, *args, **kwargs)
+            return method(self, *arguments, **keyword_arguments)
 
     return wrapper
 
@@ -224,21 +224,21 @@ class Store:
         """
         if str(path) == ":memory:" or not path.is_file():
             return
-        connection = sqlite3.connect(str(path))
+        connection: sqlite3.Connection = sqlite3.connect(str(path))
         try:
-            has_mails = (
+            has_mails: bool = (
                 connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mails'"
                 ).fetchone()
                 is not None
             )
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            version: int = connection.execute("PRAGMA user_version").fetchone()[0]
         finally:
             connection.close()
         if not has_mails or version >= SCHEMA_VERSION:
             return
-        stamp = _now().strftime("%Y%m%dT%H%M%SZ")
-        backup_path = path.with_name(f"{path.name}.v1-{stamp}.bak")
+        stamp: str = _now().strftime("%Y%m%dT%H%M%SZ")
+        backup_path: Path = path.with_name(f"{path.name}.v1-{stamp}.bak")
         path.rename(backup_path)
         logger.warning("moved pre-multi-account database to %s and created a new one", backup_path)
 
@@ -306,7 +306,9 @@ class Store:
         Returns:
             The mail, or None when it is unknown.
         """
-        row = self.db.execute("SELECT data FROM mails WHERE id=?", (mail_id,)).fetchone()
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT data FROM mails WHERE id=?", (mail_id,)
+        ).fetchone()
         return MailItem.model_validate_json(row["data"]) if row else None
 
     @_locked
@@ -328,7 +330,7 @@ class Store:
         Returns:
             The undecided mails, newest first.
         """
-        rows = self.db.execute(
+        rows: sqlite3.Cursor = self.db.execute(
             "SELECT m.data FROM mails m LEFT JOIN decisions d ON d.mail_id = m.id "
             "WHERE d.mail_id IS NULL ORDER BY m.date DESC LIMIT ?",
             (limit,),
@@ -360,7 +362,7 @@ class Store:
         Returns:
             The new run id.
         """
-        run_id = uuid.uuid4().hex
+        run_id: str = uuid.uuid4().hex
         self.db.execute(
             "INSERT INTO runs (id, started_at, dry_run, status) VALUES (?, ?, ?, 'running')",
             (run_id, _timestamp(_now()), int(dry_run)),
@@ -396,7 +398,7 @@ class Store:
         Returns:
             True when a running run started within `max_age_hours`.
         """
-        cutoff = _timestamp(_now() - timedelta(hours=max_age_hours))
+        cutoff: str = _timestamp(_now() - timedelta(hours=max_age_hours))
         return (
             self.db.execute(
                 "SELECT 1 FROM runs WHERE status='running' AND started_at >= ? LIMIT 1", (cutoff,)
@@ -411,7 +413,7 @@ class Store:
         Returns:
             The start time, or None when there is no such run.
         """
-        row = self.db.execute(
+        row: sqlite3.Row | None = self.db.execute(
             "SELECT started_at FROM runs WHERE dry_run=0 AND status='ok' ORDER BY seq DESC LIMIT 1"
         ).fetchone()
         return _parse_timestamp(row["started_at"]) if row else None
@@ -532,7 +534,7 @@ class Store:
         Returns:
             Pairs of mail and decision.
         """
-        rows = self.db.execute(
+        rows: sqlite3.Cursor = self.db.execute(
             "SELECT m.data AS mail, d.data AS decision FROM decisions d "
             "JOIN mails m ON m.id = d.mail_id WHERE d.applied = 0 ORDER BY m.date"
         )
@@ -554,7 +556,9 @@ class Store:
         Returns:
             The decision, or None when there is none.
         """
-        row = self.db.execute("SELECT data FROM decisions WHERE mail_id=?", (mail_id,)).fetchone()
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT data FROM decisions WHERE mail_id=?", (mail_id,)
+        ).fetchone()
         return Decision.model_validate_json(row["data"]) if row else None
 
     @_locked
@@ -576,7 +580,7 @@ class Store:
         Returns:
             Pairs of mail and decision (None when undecided).
         """
-        sql = (
+        sql: str = (
             "SELECT m.data AS mail, d.data AS decision FROM mails m "
             "LEFT JOIN decisions d ON d.mail_id = m.id WHERE 1=1"
         )
@@ -633,13 +637,13 @@ class Store:
         Returns:
             The approval id and whether it was just created.
         """
-        row = self.db.execute(
+        row: sqlite3.Row | None = self.db.execute(
             "SELECT id FROM approvals WHERE mail_id=? AND kind=? ORDER BY id LIMIT 1",
             (mail_id, kind),
         ).fetchone()
         if row:
             return row["id"], False
-        cursor = self.db.execute(
+        cursor: sqlite3.Cursor = self.db.execute(
             "INSERT INTO approvals (mail_id, kind, reasons, status, created_at) "
             "VALUES (?, ?, ?, 'pending', ?)",
             (mail_id, kind, json.dumps(reasons), _timestamp(_now())),
@@ -681,12 +685,12 @@ class Store:
         Returns:
             The matching approvals.
         """
-        sql = "SELECT * FROM approvals WHERE status=?"
+        sql: str = "SELECT * FROM approvals WHERE status=?"
         parameters: list[str] = [status]
         if account_ids:
             sql += f" AND {ACCOUNT_OF_MAIL_ID_SQL} IN ({_placeholders(account_ids)})"
             parameters.extend(account_ids)
-        rows = self.db.execute(sql + " ORDER BY id", parameters)
+        rows: sqlite3.Cursor = self.db.execute(sql + " ORDER BY id", parameters)
         return [self._approval(row) for row in rows]
 
     @_locked
@@ -699,7 +703,9 @@ class Store:
         Returns:
             The approval, or None when it is unknown.
         """
-        row = self.db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT * FROM approvals WHERE id=?", (approval_id,)
+        ).fetchone()
         return self._approval(row) if row else None
 
     @_locked
@@ -713,7 +719,7 @@ class Store:
         Returns:
             True when the approval was pending and is now claimed, False otherwise.
         """
-        cursor = self.db.execute(
+        cursor: sqlite3.Cursor = self.db.execute(
             "UPDATE approvals SET status=?, resolved_at=? WHERE id=? AND status='pending'",
             (status, _timestamp(_now()), approval_id),
         )
@@ -777,13 +783,13 @@ class Store:
         Returns:
             The entries, newest first.
         """
-        sql = "SELECT * FROM action_log"
+        sql: str = "SELECT * FROM action_log"
         parameters: list[Any] = []
         if account_ids:
             sql += f" WHERE {ACCOUNT_OF_MAIL_ID_SQL} IN ({_placeholders(account_ids)})"
             parameters.extend(account_ids)
         parameters.append(limit)
-        rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", parameters)
+        rows: sqlite3.Cursor = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", parameters)
         return [
             ActionRecord(
                 id=row["id"],
@@ -807,7 +813,9 @@ class Store:
         Returns:
             The cached answer, or None when not cached.
         """
-        row = self.db.execute("SELECT has_sent FROM sent_cache WHERE addr=?", (address,)).fetchone()
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT has_sent FROM sent_cache WHERE addr=?", (address,)
+        ).fetchone()
         return None if row is None else bool(row["has_sent"])
 
     @_locked
@@ -874,18 +882,18 @@ class Store:
         Returns:
             The last sync time, or None when the account never synced.
         """
-        row = self.db.execute(
+        row: sqlite3.Row | None = self.db.execute(
             "SELECT synced_at FROM account_sync WHERE account_id=?", (account_id,)
         ).fetchone()
         return _parse_timestamp(row["synced_at"]) if row else None
 
     @_locked
-    def set_account_synced_at(self, account_id: str, at: datetime) -> None:
+    def set_account_synced_at(self, account_id: str, synced_at: datetime) -> None:
         """Store the sync watermark of an account.
 
         Args:
             account_id: The account id.
-            at: The sync time.
+            synced_at: The sync time.
 
         Returns:
             None.
@@ -893,7 +901,7 @@ class Store:
         self.db.execute(
             "INSERT INTO account_sync (account_id, synced_at) VALUES (?, ?) "
             "ON CONFLICT(account_id) DO UPDATE SET synced_at=excluded.synced_at",
-            (account_id, _timestamp(at)),
+            (account_id, _timestamp(synced_at)),
         )
         self.db.commit()
 
@@ -907,7 +915,7 @@ class Store:
         Returns:
             The session id, or None when there is none.
         """
-        row = self.db.execute(
+        row: sqlite3.Row | None = self.db.execute(
             "SELECT session_id FROM chat_sessions WHERE mail_id=?", (mail_id,)
         ).fetchone()
         return row["session_id"] if row else None
