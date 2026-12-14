@@ -2,18 +2,17 @@
 
 import base64
 import logging
-import re
 import threading
 from email.errors import HeaderParseError
 from email.message import EmailMessage
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 import httpx
 from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
 
 from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
+from pigeon.providers.unsubscribe import run_unsubscribe
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem
 
@@ -21,9 +20,6 @@ log = logging.getLogger(__name__)
 
 LABEL_IMPORTANT = "Pigeon/Important"
 LABEL_UNSUBSCRIBED = "Pigeon/Unsubscribed"
-UNSUB_TIMEOUT = 10.0
-_ADDR_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+$")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def category_label(category: Category) -> str:
@@ -129,41 +125,38 @@ class GmailActions:
         self.store.log_action(mail.id, "label_category", "ok", str(category))
         return True
 
-    # -- unsubscribe
     def unsubscribe(self, mail: MailItem, allow_get: bool = False) -> bool:
-        info = mail.list_unsubscribe
+        """Unsubscribe from a mail's sender, then record it and archive the mail.
+
+        The archive happens only after a successful unsubscribe, and an archive
+        failure does not undo the unsubscribe.
+
+        Args:
+            mail: Mail whose sender to unsubscribe from.
+            allow_get: Whether a plain https GET is permitted.
+
+        Returns:
+            True when an unsubscribe method succeeded, False when it was skipped
+            or failed.
+        """
         try:
-            if info and info.one_click and info.https_url:
-                method = "one-click"
-                resp = self.http.post(
-                    info.https_url, data={"List-Unsubscribe": "One-Click"}, timeout=UNSUB_TIMEOUT
-                )
-                resp.raise_for_status()
-            elif info and info.mailto:
-                method = "mailto"
-                self._send_unsubscribe_mail(info.mailto)
-            elif info and info.https_url and allow_get:
-                method = "get"
-                resp = self.http.get(info.https_url, timeout=UNSUB_TIMEOUT, follow_redirects=True)
-                resp.raise_for_status()
-            else:
-                reason = (
-                    "no List-Unsubscribe header"
-                    if not info
-                    else "only a plain https link, which requires approval (allow_get)"
-                    if info.https_url
-                    else "no usable unsubscribe method"
-                )
-                log.warning("unsubscribe skipped for %s: %s", mail.id, reason)
-                self.store.log_action(mail.id, "unsubscribe", "skipped", reason)
-                return False
+            outcome = run_unsubscribe(
+                mail.list_unsubscribe,
+                self.http,
+                self._send_message,
+                allow_get,
+                from_address=None,
+            )
         except (HttpError, httpx.HTTPError, ValueError, HeaderParseError) as e:
             self._fail(mail.id, "unsubscribe", e)
             return False
+        if outcome.method is None:
+            log.warning("unsubscribe skipped for %s: %s", mail.id, outcome.skip_reason)
+            self.store.log_action(mail.id, "unsubscribe", "skipped", outcome.skip_reason)
+            return False
 
         self.store.mark_unsubscribed(mail.account_id, mail.from_addr)
-        self.store.log_action(mail.id, "unsubscribe", "ok", method)
-        # Archive only after a successful unsubscribe; an archive failure does not undo it.
+        self.store.log_action(mail.id, "unsubscribe", "ok", outcome.method)
         try:
             ids = self.ensure_labels()
             self._modify(mail.native_id, [ids[LABEL_UNSUBSCRIBED]], ["INBOX"])
@@ -173,17 +166,18 @@ class GmailActions:
             self.store.log_action(mail.id, "archive", "ok")
         return True
 
-    def _send_unsubscribe_mail(self, mailto: str) -> None:
-        parts = urlsplit(mailto)
-        addr = unquote(parts.path)
-        if _CONTROL_RE.search(addr) or not _ADDR_RE.match(addr):
-            raise ValueError(f"invalid mailto address: {addr!r}")
-        # Fixed subject and empty body: never let the sender choose what we write.
-        msg = EmailMessage()
-        msg["To"] = addr
-        msg["Subject"] = "unsubscribe"
-        msg.set_content("")
-        self._execute(self.service.users().messages().send(userId="me", body={"raw": _raw(msg)}))
+    def _send_message(self, message: EmailMessage) -> None:
+        """Send a message through the Gmail API.
+
+        Args:
+            message: Message to send.
+
+        Returns:
+            None.
+        """
+        self._execute(
+            self.service.users().messages().send(userId="me", body={"raw": _raw(message)})
+        )
 
     # -- trash / drafts
     def trash(self, mail: MailItem) -> bool:

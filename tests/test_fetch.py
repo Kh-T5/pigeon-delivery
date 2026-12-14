@@ -8,9 +8,6 @@ import pytest
 from pigeon.gmail.fetch import (
     GMAIL_REQUEST_RETRIES,
     GmailFetcher,
-    html_to_text,
-    normalize_addr,
-    parse_list_unsubscribe,
     parse_message,
 )
 from pigeon.store import Store
@@ -20,35 +17,6 @@ FIX = Path(__file__).parent / "fixtures" / "gmail_messages"
 
 def load(name):
     return json.loads((FIX / f"{name}.json").read_text())
-
-
-def test_normalize_addr():
-    assert normalize_addr('"Bob" <Bob@X.com>') == ("Bob", "bob@x.com")
-
-
-def test_parse_list_unsubscribe_one_click():
-    info = parse_list_unsubscribe("<https://u.com/x>", "List-Unsubscribe=One-Click")
-    assert info.one_click is True and info.https_url == "https://u.com/x"
-
-
-def test_parse_list_unsubscribe_get_only():
-    info = parse_list_unsubscribe("<https://u.com/x>", None)
-    assert info.one_click is False and info.https_url == "https://u.com/x"
-
-
-def test_parse_list_unsubscribe_mailto():
-    info = parse_list_unsubscribe("<mailto:u@x.com>", "List-Unsubscribe=One-Click")
-    assert info.mailto == "mailto:u@x.com" and info.https_url is None and not info.one_click
-
-
-def test_parse_list_unsubscribe_malformed():
-    assert parse_list_unsubscribe("garbage, <>", None) is None
-    assert parse_list_unsubscribe(None, None) is None
-
-
-def test_html_to_text_drops_script_style():
-    t = html_to_text("<style>a{}</style><script>x()</script><p>Hi <b>there</b></p>")
-    assert "x()" not in t and "a{}" not in t and "Hi" in t and "<" not in t
 
 
 def test_parse_message_scopes_id_to_account() -> None:
@@ -79,7 +47,10 @@ def test_parse_message_plain():
 
 
 def test_parse_message_multipart_prefers_plain():
-    assert parse_message(load("multipart_alternative"), "work", "me@x.com", 2000).body == "PLAINVERSION"
+    assert (
+        parse_message(load("multipart_alternative"), "work", "me@x.com", 2000).body
+        == "PLAINVERSION"
+    )
 
 
 def test_parse_message_html_only_and_truncation():

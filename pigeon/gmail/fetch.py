@@ -7,71 +7,18 @@ import re
 import threading
 import time
 from datetime import UTC, datetime
-from email.utils import getaddresses, parseaddr, parsedate_to_datetime
-from html.parser import HTMLParser
-from typing import Any, ClassVar
+from email.utils import getaddresses, parsedate_to_datetime
+from typing import Any
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
 
+from pigeon.providers.message import html_to_text, normalize_address, parse_list_unsubscribe
 from pigeon.store import Store
-from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo, make_mail_id
+from pigeon.swarm.schema import MailItem, Signals, make_mail_id
 
 _SAFE_ADDR = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
 GMAIL_REQUEST_RETRIES: int = 6
-
-
-def normalize_addr(value: str) -> tuple[str, str]:
-    name, addr = parseaddr(value or "")
-    return name, addr.lower()
-
-
-def parse_list_unsubscribe(header: str | None, post_header: str | None) -> UnsubscribeInfo | None:
-    if not header:
-        return None
-    https_url = mailto = None
-    for entry in re.findall(r"<([^<>]*)>", header):
-        entry = entry.strip()
-        low = entry.lower()
-        if low.startswith("https://") and https_url is None:
-            https_url = entry
-        elif low.startswith("mailto:") and mailto is None:
-            mailto = entry
-    if not https_url and not mailto:
-        return None
-    one_click = bool(https_url) and "list-unsubscribe=one-click" in (post_header or "").lower()
-    return UnsubscribeInfo(https_url=https_url, mailto=mailto, one_click=one_click)
-
-
-class _TextExtractor(HTMLParser):
-    _SKIP: ClassVar[set[str]] = {"script", "style"}
-    _BREAK: ClassVar[set[str]] = {"p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in self._SKIP:
-            self._skip_depth += 1
-        elif tag in self._BREAK:
-            self.parts.append(" ")
-
-    def handle_endtag(self, tag):
-        if tag in self._SKIP and self._skip_depth:
-            self._skip_depth -= 1
-
-    def handle_data(self, data):
-        if not self._skip_depth:
-            self.parts.append(data)
-
-
-def html_to_text(html: str) -> str:
-    p = _TextExtractor()
-    p.feed(html)
-    p.close()
-    return re.sub(r"\s+", " ", "".join(p.parts)).strip()
 
 
 def _headers(part: dict) -> dict[str, str]:
@@ -139,7 +86,7 @@ def parse_message(raw: dict, account_id: str, user_email: str, body_limit: int) 
     """
     payload = raw.get("payload", {})
     h = _headers(payload)
-    name, addr = normalize_addr(h.get("from", ""))
+    name, addr = normalize_address(h.get("from", ""))
     to = _addr_list(h.get("to"))
     unsub = parse_list_unsubscribe(h.get("list-unsubscribe"), h.get("list-unsubscribe-post"))
     return MailItem(
@@ -295,7 +242,7 @@ class GmailFetcher:
         if not messages:
             return False
         first = _headers(messages[0].get("payload", {}))
-        return normalize_addr(first.get("from", ""))[1] == self.user_email
+        return normalize_address(first.get("from", ""))[1] == self.user_email
 
     def fetch_recent(
         self, lookback_hours: int, max_results: int, now: float | None = None
