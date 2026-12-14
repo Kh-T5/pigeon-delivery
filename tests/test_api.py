@@ -1,13 +1,16 @@
+import threading
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from pigeon.accounts.model import Account
 from pigeon.api import Deps, create_app
 from pigeon.config import Settings
-from pigeon.pipeline import RunSummary
+from pigeon.pipeline import FetchResult, RunSummary
 from pigeon.store import Store
 from pigeon.swarm.schema import Decision, MailItem, Signals, split_mail_id
 
@@ -49,7 +52,18 @@ def make_decision(mail_id, category="work", priority=50, flag=False):
 
 
 class FakeActions:
-    def __init__(self, draft_id="d1", trash_ok=True):
+    """Provider fake that records trash calls and returns a configured draft id."""
+
+    def __init__(self, draft_id: str | None = "d1", trash_ok: bool = True) -> None:
+        """Configure the draft id and the trash outcome.
+
+        Args:
+            draft_id: Draft id returned by `create_draft`.
+            trash_ok: Outcome returned by `trash`.
+
+        Returns:
+            None.
+        """
         self.draft_id = draft_id
         self.trash_ok = trash_ok
         self.trashed = []
@@ -66,10 +80,28 @@ class FakeActions:
         self.trashed.append(mail.id)
         return self.trash_ok
 
-    def unsubscribe(self, mail, allow_get=False):
+    def unsubscribe(self, mail: MailItem, allow_get: bool = False) -> bool:
+        """Pretend to unsubscribe.
+
+        Args:
+            mail: The mail the call is about.
+            allow_get: Whether a GET fallback is allowed.
+
+        Returns:
+            Always True.
+        """
         return True
 
-    def create_draft(self, mail, body, from_address, thread_id):
+    def create_draft(self, reply_to: MailItem, body: str) -> str | None:
+        """Return the configured draft id.
+
+        Args:
+            reply_to: Mail being answered.
+            body: Reply body.
+
+        Returns:
+            The configured draft id.
+        """
         return self.draft_id
 
 
@@ -80,11 +112,11 @@ class FakeReply:
 
 
 class FakeSwarm:
-    pass
+    """Placeholder swarm; the pipeline is stubbed in these tests."""
 
 
 @pytest.fixture(autouse=True)
-def run_from_tmp_dir(tmp_path, monkeypatch):
+def run_from_tmp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Run each test from its temporary directory, so a default `dry_runs/` never lands in the repo.
 
     Args:
@@ -103,29 +135,70 @@ def store(tmp_path):
 
 
 @pytest.fixture
-def actions():
+def actions() -> FakeActions:
+    """Build a provider fake.
+
+    Returns:
+        The fake.
+    """
     return FakeActions()
 
 
+def empty_fetch() -> FetchResult:
+    """Build a fetch result without mails, accounts or errors.
+
+    Returns:
+        The empty fetch result.
+    """
+    return FetchResult(mails=[], synced={}, errors={})
+
+
+def make_deps(store: Store, provider: Any = None, **overrides: Any) -> Deps:
+    """Build dependencies around one provider fake, with overridable fields.
+
+    Args:
+        store: The store the API serves.
+        provider: Provider returned for every account, defaulting to a fresh fake.
+        **overrides: `Deps` fields that replace the defaults.
+
+    Returns:
+        The dependencies.
+    """
+    chosen: Any = provider if provider is not None else FakeActions()
+    fields: dict[str, Any] = {
+        "store": store,
+        "settings": Settings(),
+        "accounts": lambda: [Account(id="work", provider="gmail", address="me@example.com")],
+        "providers": lambda: ({"work": chosen}, {}),
+        "provider_for": lambda account_id: chosen,
+        "swarm": lambda: FakeSwarm(),
+        "reply": lambda: FakeReply(),
+        "fetch": empty_fetch,
+        "now": lambda: NOW,
+    }
+    fields.update(overrides)
+    return Deps(**fields)
+
+
 @pytest.fixture
-def client(store, actions):
-    deps = Deps(
-        store=store,
-        settings=Settings(),
-        actions=lambda: actions,
-        swarm=lambda: FakeSwarm(),
-        reply=lambda: FakeReply(),
-        fetch_mails=list,
-        now=lambda: NOW,
-    )
-    return TestClient(create_app(deps))
+def client(store: Store, actions: FakeActions) -> TestClient:
+    """Build a test client over the default dependencies.
+
+    Args:
+        store: The store fixture.
+        actions: The provider fake or fleet used by the test.
+
+    Returns:
+        The client.
+    """
+    return TestClient(create_app(make_deps(store, actions)))
 
 
 def seed(store):
     store.upsert_mail(make_mail("work:m1", 9))
     store.upsert_mail(make_mail("work:m2", 10))
     store.upsert_mail(make_mail("work:m3", 11))
-    store.upsert_mail(make_mail("work:m4", 12))  # undecided
+    store.upsert_mail(make_mail("work:m4", 12))
     run = store.start_run(False)
     store.save_decision(run, make_decision("work:m1", "work", 40, True))
     store.save_decision(run, make_decision("work:m2", "personal", 90, True))
@@ -153,7 +226,7 @@ def test_digest_returns_flagged_sorted(client, store):
 
 def test_digest_skips_running_run(client, store):
     run = seed(store)
-    store.start_run(False)  # a newer run still in progress
+    store.start_run(False)
     body = client.get("/digest/today").json()
     assert body["run_id"] == run and body["digest"] == "# Digest"
 
@@ -214,14 +287,33 @@ def test_approve_flow_and_409_on_second_approve(client, store, actions):
     assert client.get("/approvals").json() == []
 
 
-def test_reject_does_not_need_gmail(store):
-    def no_gmail():
+def test_reject_does_not_need_gmail(store: Store) -> None:
+    """Reject does not need gmail.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+
+    def no_gmail(*arguments: str) -> NoReturn:
+        """Fail like a missing Gmail authorization.
+
+        Args:
+            *arguments: Ignored, so it serves as `provider_for` too.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            HTTPException: Always, with status 503.
+        """
         raise HTTPException(503, "no gmail")
 
-    deps = Deps(
-        store=store, settings=Settings(), actions=no_gmail, swarm=no_gmail, reply=no_gmail,
-        fetch_mails=list,
-    )  # fmt: skip
+    deps = make_deps(
+        store, providers=no_gmail, provider_for=no_gmail, swarm=no_gmail, reply=no_gmail
+    )
     c = TestClient(create_app(deps))
     seed(store)
     aid = store.add_approval("work:m3", "delete", ["stale"])
@@ -267,33 +359,56 @@ def test_actions_limit(client: TestClient, store: Store) -> None:
     assert set(rows[0]) == {"id", "account_id", "mail_id", "action", "status", "detail", "at"}
 
 
-def test_post_runs_dry_run(store, monkeypatch, tmp_path):
+def test_post_runs_dry_run(store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Post runs dry run.
+
+    Args:
+        store: The store fixture.
+        monkeypatch: Pytest fixture used to patch the environment.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     seen = {}
 
-    def fake_run_pipeline(**kw):
+    def fake_run_pipeline(**kw: Any) -> RunSummary:
+        """Record the pipeline arguments and return a fixed summary.
+
+        Args:
+            **kw: The keyword arguments of `run_pipeline`.
+
+        Returns:
+            A fixed summary.
+        """
         seen.update(kw)
         return RunSummary(run_id="r1", processed=2, digest="d")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
     mails = [make_mail("work:m1")]
     swarm = FakeSwarm()
-    deps = Deps(
-        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        actions=lambda: pytest.fail("no gmail actions"),
-        swarm=lambda: swarm, reply=lambda: FakeReply(), fetch_mails=lambda: mails,
-    )  # fmt: skip
+    fetch = FetchResult(mails=mails, synced={}, errors={})
+    deps = make_deps(
+        store,
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        providers=lambda: pytest.fail("no providers on a dry run"),
+        swarm=lambda: swarm,
+        fetch=lambda: fetch,
+    )
     c = TestClient(create_app(deps))
     r = c.post("/runs", json={"dry_run": True})
     assert r.status_code == 200
     assert r.json()["run_id"] == "r1"
     assert r.json()["processed"] == 2
     assert seen["dry_run"] is True
-    assert seen["actions"] is None
+    assert seen["providers"] is None
     assert seen["swarm"] is swarm
-    assert seen["mails"] == mails
+    assert seen["fetch"] is fetch
 
 
-def test_post_runs_reports_dry_run_store(store, monkeypatch, tmp_path):
+def test_post_runs_reports_dry_run_store(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """The /runs response carries `dry_run_store`: the path for dry runs, empty for live.
 
     Args:
@@ -305,41 +420,71 @@ def test_post_runs_reports_dry_run_store(store, monkeypatch, tmp_path):
         None.
     """
 
-    def fake_run_pipeline(**kw):
+    def fake_run_pipeline(**kw: Any) -> RunSummary:
+        """Return a summary that depends on the dry-run flag.
+
+        Args:
+            **kw: The keyword arguments of `run_pipeline`.
+
+        Returns:
+            A summary with or without a dry-run store path.
+        """
         if kw["dry_run"]:
             return RunSummary(run_id="r1", dry_run_store="/snap/x.db")
         return RunSummary(run_id="r2")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
-    deps = Deps(
-        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        actions=lambda: FakeActions(), swarm=lambda: FakeSwarm(), reply=lambda: FakeReply(),
-        fetch_mails=list,
-    )  # fmt: skip
+    deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"))
     c = TestClient(create_app(deps))
     assert c.post("/runs", json={"dry_run": True}).json()["dry_run_store"] == "/snap/x.db"
     assert c.post("/runs", json={"dry_run": False}).json()["dry_run_store"] == ""
 
 
-def test_post_runs_live_uses_actions(client, actions, monkeypatch):
+def test_post_runs_live_uses_providers(
+    client: TestClient, actions: FakeActions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post runs live uses providers.
+
+    Args:
+        client: The API test client.
+        actions: The provider fake or fleet used by the test.
+        monkeypatch: Pytest fixture used to patch the environment.
+
+    Returns:
+        None.
+    """
     seen = {}
     monkeypatch.setattr(
         "pigeon.api.run_pipeline",
         lambda **kw: seen.update(kw) or RunSummary(run_id="r2"),
     )
     assert client.post("/runs", json={"dry_run": False}).status_code == 200
-    assert seen["actions"] is actions
+    assert seen["providers"] == {"work": actions}
     assert seen["dry_run"] is False
 
 
-def test_post_runs_503_without_provisioning(store):
-    def missing():
+def test_post_runs_503_without_provisioning(store: Store) -> None:
+    """Post runs 503 without provisioning.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+
+    def missing() -> NoReturn:
+        """Fail like a missing provisioning.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            HTTPException: Always, with status 503.
+        """
         raise HTTPException(503, "run `pigeon provision` first")
 
-    deps = Deps(
-        store=store, settings=Settings(), actions=lambda: FakeActions(), swarm=missing,
-        reply=missing, fetch_mails=list,
-    )  # fmt: skip
+    deps = make_deps(store, swarm=missing, reply=missing)
     r = TestClient(create_app(deps)).post("/runs", json={"dry_run": False})
     assert r.status_code == 503
     assert r.json()["detail"] == "run `pigeon provision` first"
@@ -370,32 +515,51 @@ def test_draft_502_on_gmail_failure(client, store, actions):
     assert r.status_code == 502
 
 
-def test_post_runs_requires_body(store):
-    deps = Deps(
-        store=store, settings=Settings(), actions=lambda: pytest.fail("called"),
-        swarm=lambda: pytest.fail("swarm called"), reply=lambda: FakeReply(), fetch_mails=list,
-    )  # fmt: skip
+def test_post_runs_requires_body(store: Store) -> None:
+    """Post runs requires body.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    deps = make_deps(store, swarm=lambda: pytest.fail("swarm called"))
     c = TestClient(create_app(deps))
     assert c.post("/runs").status_code == 422
     assert c.post("/runs", json={}).status_code == 422
 
 
-def test_post_runs_concurrent_returns_409(store, monkeypatch, tmp_path):
-    import threading
+def test_post_runs_concurrent_returns_409(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Post runs concurrent returns 409.
 
+    Args:
+        store: The store fixture.
+        monkeypatch: Pytest fixture used to patch the environment.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     started, release = threading.Event(), threading.Event()
 
-    def slow_pipeline(**kw):
+    def slow_pipeline(**kw: Any) -> RunSummary:
+        """Block until released, then return a fixed summary.
+
+        Args:
+            **kw: The keyword arguments of `run_pipeline`.
+
+        Returns:
+            A fixed summary.
+        """
         started.set()
         release.wait(5)
         return RunSummary(run_id="r1")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", slow_pipeline)
-    deps = Deps(
-        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        actions=lambda: FakeActions(),
-        swarm=lambda: FakeSwarm(), reply=lambda: FakeReply(), fetch_mails=list,
-    )  # fmt: skip
+    deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"))
     c = TestClient(create_app(deps))
     first = {}
     t = threading.Thread(target=lambda: first.update(r=c.post("/runs", json={"dry_run": True})))
@@ -410,34 +574,54 @@ def test_post_runs_concurrent_returns_409(store, monkeypatch, tmp_path):
     assert c.post("/runs", json={"dry_run": True}).status_code == 200
 
 
-def test_run_lock_released_by_worker(store, tmp_path):
+def test_run_lock_released_by_worker(store: Store, tmp_path: Path) -> None:
+    """Run lock released by worker.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     calls = []
 
-    def swarm():
+    def swarm() -> FakeSwarm:
+        """Fail the first call with a 503, then return a swarm.
+
+        Returns:
+            The swarm fake.
+
+        Raises:
+            HTTPException: On the first call, with status 503.
+        """
         calls.append(1)
         if len(calls) == 1:
             raise HTTPException(503, "run `pigeon provision` first")
         return FakeSwarm()
 
-    deps = Deps(
-        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        actions=lambda: FakeActions(), swarm=swarm,
-        reply=lambda: FakeReply(), fetch_mails=list,
-    )  # fmt: skip
+    deps = make_deps(store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"), swarm=swarm)
     c = TestClient(create_app(deps))
     assert c.post("/runs", json={"dry_run": True}).status_code == 503
-    # lock was released by the worker despite the exception: the next run is not a 409
     assert c.post("/runs", json={"dry_run": True}).status_code == 200
 
 
-def test_post_runs_409_when_run_in_progress_elsewhere(store, tmp_path):
-    store.start_run(False)  # a CLI/cron run in another process
-    deps = Deps(
-        store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        actions=lambda: FakeActions(),
-        swarm=lambda: FakeSwarm(), reply=lambda: FakeReply(),
-        fetch_mails=lambda: pytest.fail("must not fetch"),
-    )  # fmt: skip
+def test_post_runs_409_when_run_in_progress_elsewhere(store: Store, tmp_path: Path) -> None:
+    """Post runs 409 when run in progress elsewhere.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    store.start_run(False)
+    deps = make_deps(
+        store,
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        fetch=lambda: pytest.fail("must not fetch"),
+    )
     r = TestClient(create_app(deps)).post("/runs", json={"dry_run": True})
     assert r.status_code == 409
     assert r.json()["detail"] == "run already in progress"

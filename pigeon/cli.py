@@ -7,9 +7,16 @@ import json
 import logging
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from pigeon.config import Settings
-from pigeon.pipeline import RunSummary
+from pigeon.pipeline import FetchResult, RunSummary
+from pigeon.providers.base import MailProvider
+from pigeon.store import Approval, Store
+from pigeon.swarm.schema import MailItem
+
+if TYPE_CHECKING:
+    from pigeon.providers.gmail import GmailProvider
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
@@ -33,14 +40,36 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _service_and_settings(settings: Settings):
-    from pigeon.gmail.auth import get_service
+def _interim_provider(settings: Settings, store: Store) -> GmailProvider:
+    """Build the Gmail provider of the single interim account.
 
-    service = get_service(settings)
-    if not settings.user_email:
-        profile = service.users().getProfile(userId="me").execute()
-        settings = Settings(**{**settings.__dict__, "user_email": profile["emailAddress"]})
-    return service, settings
+    Until the account registry exists, the one Gmail account is served under the id
+    `INTERIM_ACCOUNT_ID`. Its address comes from the settings, or from the Gmail profile.
+
+    Args:
+        settings: Runtime settings.
+        store: Store used by the provider for the sent cache and the action log.
+
+    Returns:
+        The provider.
+
+    Raises:
+        AuthRequired: When Gmail is not authorized.
+    """
+    import httpx
+
+    from pigeon.accounts.model import Account
+    from pigeon.gmail.auth import get_service
+    from pigeon.providers.gmail import GmailProvider
+    from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
+
+    service: Any = get_service(settings)
+    address: str = settings.user_email
+    if not address:
+        profile: dict[str, Any] = service.users().getProfile(userId="me").execute()
+        address = profile["emailAddress"]
+    account: Account = Account(id=INTERIM_ACCOUNT_ID, provider="gmail", address=address)
+    return GmailProvider(account, service, store, httpx.Client(), settings.body_limit)
 
 
 def _swarm(settings: Settings):
@@ -104,90 +133,133 @@ def _configure_progress_logging() -> None:
     logger.addHandler(handler)
 
 
-def _cmd_run(args, settings: Settings) -> None:
-    from pigeon.pipeline import fetch_for_run, run_pipeline
+def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
+    """Run the pipeline once, then print the summary and exit with `run_exit_code`.
 
-    _configure_progress_logging()
-    from pigeon.store import Store
-    from pigeon.swarm.schema import MailItem
+    With `--fixture` the mails come from a JSON file, nothing touches a mailbox and the run
+    is a dry run on an in-memory store.
 
-    if args.fixture:
-        mails = [MailItem.model_validate(x) for x in json.loads(args.fixture.read_text())]
-        summary = run_pipeline(
-            settings=settings,
-            mails=mails,
-            swarm=_swarm(settings),
-            store=Store(Path(":memory:")),
-            actions=None,
-            dry_run=True,
-        )
-        _print_summary(summary)
-        sys.exit(run_exit_code(summary))
+    Args:
+        args: Parsed arguments (`fixture`, `dry_run`).
+        settings: Runtime settings.
 
-    import httpx
+    Returns:
+        None.
 
-    from pigeon.gmail.actions import GmailActions
-    from pigeon.gmail.fetch import GmailFetcher
-    from pigeon.pipeline import RunInProgress
+    Raises:
+        SystemExit: Always, with the exit code of the run, or a message when a run is
+            already in progress.
+    """
+    from pigeon.pipeline import RunInProgress, fetch_for_run, run_pipeline
     from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
 
-    store = Store(settings.db_path)
-    if store.has_running_run():  # e.g. a run started from the app's API
+    _configure_progress_logging()
+
+    if args.fixture:
+        fixture_mails: list[MailItem] = [
+            MailItem.model_validate(entry) for entry in json.loads(args.fixture.read_text())
+        ]
+        fixture_summary: RunSummary = run_pipeline(
+            settings=settings,
+            fetch=FetchResult(mails=fixture_mails, synced={}, errors={}),
+            swarm=_swarm(settings),
+            store=Store(Path(":memory:")),
+            providers=None,
+            dry_run=True,
+        )
+        _print_summary(fixture_summary)
+        sys.exit(run_exit_code(fixture_summary))
+
+    store: Store = Store(settings.db_path)
+    if store.has_running_run():
         sys.exit("run already in progress")
-    service, settings = _service_and_settings(settings)
-    fetcher = GmailFetcher(
-        service, store, INTERIM_ACCOUNT_ID, settings.user_email, settings.body_limit
-    )
-    mails = fetch_for_run(fetcher, store, settings)
+    provider: GmailProvider = _interim_provider(settings, store)
+    providers: dict[str, MailProvider] = {INTERIM_ACCOUNT_ID: provider}
+    fetch: FetchResult = fetch_for_run(providers, store, settings)
     try:
-        with httpx.Client() as http:
-            summary = run_pipeline(
-                settings=settings,
-                mails=mails,
-                swarm=_swarm(settings),
-                store=store,
-                actions=GmailActions(service, store, http),
-                dry_run=args.dry_run,
-            )
-    except RunInProgress as e:
-        sys.exit(str(e))
+        summary: RunSummary = run_pipeline(
+            settings=settings,
+            fetch=fetch,
+            swarm=_swarm(settings),
+            store=store,
+            providers=providers,
+            dry_run=args.dry_run,
+        )
+    except RunInProgress as error:
+        sys.exit(str(error))
     _print_summary(summary)
     sys.exit(run_exit_code(summary))
 
 
-def _cmd_approve(args, settings: Settings, parser: argparse.ArgumentParser) -> None:
-    from pigeon.store import Store
+def _cmd_approve(
+    args: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
+) -> None:
+    """List the pending approvals, or approve or reject one.
 
-    store = Store(settings.db_path)
+    Args:
+        args: Parsed arguments (`list_`, `id`, `yes`, `no`).
+        settings: Runtime settings.
+        parser: The argument parser, used to report a usage error.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message when the approval is unknown or not pending.
+    """
+    store: Store = Store(settings.db_path)
     if args.list_:
-        pending = store.list_approvals()
+        pending: list[Approval] = store.list_approvals()
         if not pending:
             print("No pending approvals.")
-        for a in pending:
-            mail = store.get_mail(a.mail_id)
-            subject = mail.subject if mail else "(mail not in store)"
-            print(f"[{a.id}] {a.kind} {a.mail_id}: {subject}")
-            for reason in a.reasons:
+        for approval in pending:
+            mail: MailItem | None = store.get_mail(approval.mail_id)
+            subject: str = mail.subject if mail else "(mail not in store)"
+            print(f"[{approval.id}] {approval.kind} {approval.mail_id}: {subject}")
+            for reason in approval.reasons:
                 print(f"      - {reason}")
         return
     if args.id is None or not (args.yes or args.no):
         parser.error("approve needs --list, or an ID with --yes or --no")
 
-    import httpx
-
-    from pigeon.gmail.actions import GmailActions
     from pigeon.pipeline import resolve_approval
+    from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
 
-    service, _ = _service_and_settings(settings)
+    interim_provider: GmailProvider = _interim_provider(settings, store)
+
+    def provider_for(account_id: str) -> MailProvider:
+        """Return the interim provider.
+
+        Args:
+            account_id: Account identifier.
+
+        Returns:
+            The provider.
+
+        Raises:
+            KeyError: When the account is unknown.
+        """
+        if account_id != INTERIM_ACCOUNT_ID:
+            raise KeyError(f"account {account_id} not found")
+        return interim_provider
+
     try:
-        with httpx.Client() as http:
-            result = resolve_approval(store, GmailActions(service, store, http), args.id, args.yes)
-    except (KeyError, ValueError) as e:
-        sys.exit(str(e.args[0]) if e.args else str(e))
+        result: Approval = resolve_approval(store, provider_for, args.id, args.yes)
+    except (KeyError, ValueError) as error:
+        sys.exit(str(error.args[0]) if error.args else str(error))
     print(f"approval {result.id}: {result.status}")
 
 
-def _cmd_serve(args, settings: Settings) -> None:
+def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
+    """Start the API server on localhost.
+
+    Args:
+        args: Parsed arguments (`port`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+    """
     import uvicorn
 
     from pigeon.api import build_deps, create_app

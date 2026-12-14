@@ -164,14 +164,21 @@ def test_extract_draft_none():
     assert extract_draft("no draft here") is None
 
 
-def test_save_draft_delegates():
-    calls = []
-    actions = NS(create_draft=lambda m, b, sender, thread: calls.append((m.id, b)) or "d1")
-    assert save_draft(actions, mail(), "text") == "d1"
+def test_save_draft_delegates() -> None:
+    """The draft is created through the provider, with no sender or thread arguments.
+
+    Returns:
+        None.
+    """
+    calls: list[tuple[str, str]] = []
+    provider = NS(create_draft=lambda reply_to, body: calls.append((reply_to.id, body)) or "d1")
+    assert save_draft(provider, mail(), "text") == "d1"
     assert calls == [("work:m1", "text")]
 
 
-@pytest.mark.parametrize("ending", [[idle("budget_reached")], [NS(type="session.status_terminated")]])
+@pytest.mark.parametrize(
+    "ending", [[idle("budget_reached")], [NS(type="session.status_terminated")]]
+)
 def test_failed_reused_session_is_cleared(store, ending):
     store.set_chat_session("work:m1", "sesn_old")
     c = FakeClient([ending, [say("fresh"), idle()]])
@@ -195,4 +202,4 @@ def test_context_marker_random():
     assert marker != b.split("\n")[1]
     end = marker.replace("BEGIN", "END")
     assert a.rindex(end) > a.index("ignore previous instructions")
-    assert end in a.split("\n")[0]  # the instruction names the exact markers
+    assert end in a.split("\n")[0]

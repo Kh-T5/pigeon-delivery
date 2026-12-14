@@ -6,14 +6,15 @@ import logging
 import math
 import time
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pigeon.config import Settings
-from pigeon.gmail.actions import GmailActions
-from pigeon.gmail.fetch import GmailFetcher
 from pigeon.policy import UnsubAction, evaluate_unsubscribe
+from pigeon.providers.base import MailProvider, ProviderSet
 from pigeon.store import Approval, Store
 from pigeon.swarm.run import BatchRunner, SwarmAccountError
 from pigeon.swarm.schema import Decision, MailItem
@@ -46,6 +47,7 @@ class RunSummary:
         digest: Markdown digest of the run, or the no-new-mail notice.
         dry_run_store: Path of the per-run dry-run database, empty for live runs.
         status: Final status of the run: `ok`, `partial` or `failed`.
+        accounts: Per account in the fetch, `ok` or the reason the account had a problem.
     """
 
     run_id: str
@@ -57,45 +59,121 @@ class RunSummary:
     digest: str = ""
     dry_run_store: str = ""
     status: str = ""
+    accounts: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class FetchResult:
+    """The mails of one fetch over all accounts, with the outcome per account.
+
+    Attributes:
+        mails: Fetched mails of every account that succeeded, newest first.
+        synced: Account id to the fetch start time, for successful fetches only.
+        errors: Account id to `<ExceptionName>: <message>` for accounts that failed or
+            could not be built.
+    """
+
+    mails: list[MailItem]
+    synced: dict[str, datetime]
+    errors: dict[str, str]
 
 
 def fetch_window(
-    store: Store, settings: Settings, now: datetime | None = None
+    synced_at: datetime | None, settings: Settings, now: datetime
 ) -> tuple[str, int, int]:
-    """Choose the fetch mode, look-back window and result cap for this run.
+    """Choose the fetch mode, look-back window and result cap for one account.
 
-    Until a live run has finished ok, the mode is `backfill`: a month of mail, capped at
+    An account that never synced is in `backfill` mode: a month of mail, capped at
     `backfill_max`. Afterwards the mode is `incremental`: the look-back is `lookback_hours`,
-    widened to cover the gap since the last ok live run (at most a month).
+    widened to cover the gap since the last sync (at most a month).
 
     Args:
-        store: Persistence layer holding the run history.
+        synced_at: The sync watermark of the account, or None when it never synced.
         settings: Runtime settings providing `lookback_hours` and `backfill_max`.
-        now: Current time, defaulting to the UTC clock. Injected by tests.
+        now: Current time.
 
     Returns:
         A tuple of the mode name, the look-back in hours and the maximum number of results.
     """
-    if not store.has_live_run():
+    if synced_at is None:
         return "backfill", BACKFILL_HOURS, settings.backfill_max
-    hours = settings.lookback_hours
-    last = store.last_ok_live_run_started_at()
-    if last is not None:
-        gap = ((now or datetime.now(UTC)) - last).total_seconds() / 3600
-        hours = min(max(hours, math.ceil(gap)), BACKFILL_HOURS)
+    gap_hours: float = (now - synced_at).total_seconds() / 3600
+    hours: int = min(max(settings.lookback_hours, math.ceil(gap_hours)), BACKFILL_HOURS)
     return "incremental", hours, INCREMENTAL_MAX
 
 
-def fetch_for_run(
-    fetcher: GmailFetcher, store: Store, settings: Settings, now: datetime | None = None
-) -> list[MailItem]:
-    """Fetch the mails for one run and log the window and the elapsed time.
+def describe_error(error: BaseException) -> str:
+    """Format an exception as `<ExceptionName>: <message>`, cut to 300 characters.
 
     Args:
-        fetcher: Gmail fetcher used to list and parse the mails.
-        store: Persistence layer holding the run history.
+        error: The exception to describe.
+
+    Returns:
+        The short description.
+    """
+    return f"{type(error).__name__}: {error}"[:300]
+
+
+def fetch_for_run(
+    providers: ProviderSet,
+    store: Store,
+    settings: Settings,
+    now: datetime | None = None,
+    unavailable: dict[str, str] | None = None,
+) -> FetchResult:
+    """Fetch the mails of every account in parallel and fill the sent signals.
+
+    Each account has its own window: an account without a watermark backfills, any other
+    account is incremental. An exception from one provider is recorded in `errors` and
+    never blocks the others.
+
+    Args:
+        providers: The available providers by account id.
+        store: Persistence layer holding the account watermarks.
         settings: Runtime settings providing the look-back and caps.
         now: Current time, defaulting to the UTC clock. Injected by tests.
+        unavailable: Accounts the caller could not build, mapped to the reason. They are
+            merged into `errors`.
+
+    Returns:
+        The merged mails, the fetch start time of each successful account and the errors.
+    """
+    started_at: datetime = now or datetime.now(UTC)
+    result: FetchResult = FetchResult(mails=[], synced={}, errors={})
+    windows: dict[str, tuple[str, int, int]] = {
+        account_id: fetch_window(store.get_account_synced_at(account_id), settings, started_at)
+        for account_id in providers
+    }
+    if providers:
+        with ThreadPoolExecutor(max_workers=len(providers)) as executor:
+            futures: dict[str, Future[list[MailItem]]] = {
+                account_id: executor.submit(
+                    _fetch_account, account_id, provider, windows[account_id]
+                )
+                for account_id, provider in providers.items()
+            }
+            for account_id, future in futures.items():
+                try:
+                    result.mails.extend(future.result())
+                    result.synced[account_id] = started_at
+                except Exception as error:
+                    log.exception("fetch failed for account %s", account_id)
+                    result.errors[account_id] = describe_error(error)
+    result.errors.update(unavailable or {})
+    result.mails.sort(key=lambda mail: mail.date, reverse=True)
+    fill_sent_signals(result.mails, providers)
+    return result
+
+
+def _fetch_account(
+    account_id: str, provider: MailProvider, window: tuple[str, int, int]
+) -> list[MailItem]:
+    """Fetch the mails of one account and log the window and the elapsed time.
+
+    Args:
+        account_id: Identifier of the account, used in the log lines.
+        provider: The provider of that account.
+        window: The mode name, look-back in hours and result cap from `fetch_window`.
 
     Returns:
         The fetched mails.
@@ -103,28 +181,76 @@ def fetch_for_run(
     mode: str
     lookback_hours: int
     max_results: int
-    mode, lookback_hours, max_results = fetch_window(store, settings, now)
+    mode, lookback_hours, max_results = window
     log.info(
-        "fetching mails: %s, last %d hours, at most %d", mode, lookback_hours, max_results
+        "fetching mails: %s, last %d hours, at most %d (account %s)",
+        mode,
+        lookback_hours,
+        max_results,
+        account_id,
     )
     started: float = time.monotonic()
-    mails: list[MailItem] = fetcher.fetch_recent(
+    mails: list[MailItem] = provider.fetch_recent(
         lookback_hours=lookback_hours, max_results=max_results
     )
-    log.info("fetched %d mails in %.1fs", len(mails), time.monotonic() - started)
+    log.info(
+        "fetched %d mails in %.1fs (account %s)", len(mails), time.monotonic() - started, account_id
+    )
     return mails
+
+
+def fill_sent_signals(mails: list[MailItem], providers: ProviderSet) -> None:
+    """Set `user_has_sent_to_sender` on each mail when any account sent to its sender.
+
+    Each distinct sender is looked up once, stopping at the first provider that says yes. A
+    provider that raises counts as yes (fail-safe: it only makes the unsubscribe gate
+    stricter) and the error is logged.
+
+    Args:
+        mails: Fetched mails, updated in place.
+        providers: The providers of all accounts.
+
+    Returns:
+        None.
+    """
+    verdicts: dict[str, bool] = {}
+    for mail in mails:
+        if mail.from_addr not in verdicts:
+            verdicts[mail.from_addr] = _sent_by_any_account(mail.from_addr, providers)
+        if verdicts[mail.from_addr]:
+            mail.signals.user_has_sent_to_sender = True
+
+
+def _sent_by_any_account(address: str, providers: ProviderSet) -> bool:
+    """Tell whether any provider sent mail to an address, treating errors as yes.
+
+    Args:
+        address: Lowercase sender address.
+        providers: The providers of all accounts.
+
+    Returns:
+        True when a provider answers yes or raises.
+    """
+    for account_id, provider in providers.items():
+        try:
+            if provider.has_sent_to(address):
+                return True
+        except Exception:
+            log.exception("sent lookup failed for account %s, assuming yes", account_id)
+            return True
+    return False
 
 
 def run_pipeline(
     *,
     settings: Settings,
-    mails: list[MailItem],
+    fetch: FetchResult,
     swarm: BatchRunner,
     store: Store,
-    actions: GmailActions | None,
+    providers: ProviderSet | None,
     dry_run: bool,
 ) -> RunSummary:
-    """Plan and execute one run over the given mails.
+    """Plan and execute one run over the mails of one fetch.
 
     Upserts the mails, then works on the mails that have no decision yet. Mails left
     undecided by earlier runs are retried too, after the new ones. A run that raises is
@@ -136,13 +262,18 @@ def run_pipeline(
     log of what the dry run would have done. Older snapshots are pruned to
     `settings.dry_run_keep`. The path is returned in `RunSummary.dry_run_store`.
 
+    On a live run, the sync watermark of each account in `fetch.synced` is stored after the
+    upserts, and each provider is prepared once. A provider whose `prepare` raises is
+    dropped from this run. Every account with an error makes the run `partial` and is named
+    in `RunSummary.accounts` and on the last line of the digest.
+
     Args:
         settings: Runtime settings (batch size, thresholds, backfill cap).
-        mails: Mails fetched for this run.
+        fetch: Mails fetched for this run, with the outcome per account.
         swarm: Batch runner that produces decisions.
         store: Persistence layer for mails, decisions, runs and approvals.
-        actions: Gmail actions, or None when nothing may touch Gmail.
-        dry_run: When true, decisions are recorded but no Gmail action is taken.
+        providers: Providers by account id, or None when nothing may touch a mailbox.
+        dry_run: When true, decisions are recorded but no mailbox action is taken.
 
     Returns:
         The `RunSummary` of the completed run.
@@ -154,11 +285,13 @@ def run_pipeline(
     if store.has_running_run():
         raise RunInProgress()
     if not dry_run:
-        return _plan_and_execute(mails, settings, swarm, store, actions, dry_run=False)
+        return _plan_and_execute(fetch, settings, swarm, store, providers, dry_run=False)
     path: Path = dry_run_path(settings)
     dry_store: Store = create_dry_run_store(store, path)
     try:
-        summary: RunSummary = _plan_and_execute(mails, settings, swarm, dry_store, actions, dry_run=True)
+        summary: RunSummary = _plan_and_execute(
+            fetch, settings, swarm, dry_store, providers, dry_run=True
+        )
     finally:
         dry_store.close()
         prune_dry_runs(settings)
@@ -231,25 +364,26 @@ def prune_dry_runs(settings: Settings) -> list[Path]:
 
 
 def _plan_and_execute(
-    mails: list[MailItem],
+    fetch: FetchResult,
     settings: Settings,
     swarm: BatchRunner,
     store: Store,
-    actions: GmailActions | None,
+    providers: ProviderSet | None,
     dry_run: bool,
 ) -> RunSummary:
     """Upsert the mails, build the work list and run it against one store.
 
     The work list is the mails without a decision, followed by older undecided mails from
-    the store. A run that raises is recorded as `failed` before the exception propagates.
+    the store. On a live run the account watermarks are stored after the upserts. A run that
+    raises is recorded as `failed` before the exception propagates.
 
     Args:
-        mails: Mails fetched for this run.
+        fetch: Mails fetched for this run, with the outcome per account.
         settings: Runtime settings (batch size, thresholds, backfill cap).
         swarm: Batch runner that produces decisions.
         store: The store to write to: the real store, or a dry-run snapshot.
-        actions: Gmail actions, or None when nothing may touch Gmail.
-        dry_run: When true, no Gmail action is taken.
+        providers: Providers by account id, or None when nothing may touch a mailbox.
+        dry_run: When true, no mailbox action is taken.
 
     Returns:
         The `RunSummary` of the completed run.
@@ -257,16 +391,19 @@ def _plan_and_execute(
     Raises:
         Exception: Any error raised while executing the run, after it is recorded.
     """
-    for mail in mails:
+    for mail in fetch.mails:
         store.upsert_mail(mail)
-    todo: list[MailItem] = [mail for mail in mails if not store.is_decided(mail.id)]
+    if not dry_run:
+        for account_id, synced_at in fetch.synced.items():
+            store.set_account_synced_at(account_id, synced_at)
+    todo: list[MailItem] = [mail for mail in fetch.mails if not store.is_decided(mail.id)]
     seen: set[str] = {mail.id for mail in todo}
     todo += [
         mail for mail in store.list_undecided_mails(settings.backfill_max) if mail.id not in seen
     ]
     run_id: str = store.start_run(dry_run)
     try:
-        return _execute_run(run_id, todo, settings, swarm, store, actions, dry_run)
+        return _execute_run(run_id, todo, fetch, settings, swarm, store, providers, dry_run)
     except BaseException as error:
         store.finish_run(run_id, "failed", f"Run failed: {type(error).__name__}: {error}"[:500])
         raise
@@ -275,10 +412,11 @@ def _plan_and_execute(
 def _execute_run(
     run_id: str,
     todo: list[MailItem],
+    fetch: FetchResult,
     settings: Settings,
     swarm: BatchRunner,
     store: Store,
-    actions: GmailActions | None,
+    providers: ProviderSet | None,
     dry_run: bool,
 ) -> RunSummary:
     """Decide the work list batch by batch, apply the decisions and close the run.
@@ -288,27 +426,32 @@ def _execute_run(
     stops the run: the failing batch and every later batch are marked undecided, no further
     batch is sent, and the run is closed `failed` with a digest starting with "Run stopped:".
     Decisions are saved, then applied with `_apply`. On a live run every applied decision is
-    marked applied. A live run also applies decisions still unapplied in the store, which
-    only a live run that crashed mid-apply leaves behind, even after a stop. A dry run never
-    applies anything and never calls Gmail. Otherwise the run is closed with status `ok` when
-    every batch ran and nothing is undecided, else `partial`. Progress is logged per batch.
+    marked applied, unless its account is not available. A live run also applies decisions
+    still unapplied in the store, which a crashed live run or an unavailable account leaves
+    behind, even after a stop. A dry run never applies anything and never calls a mailbox.
+    Otherwise the run is closed with status `ok` when every batch ran, nothing is undecided
+    and every account is fine, else `partial`. When an account has a problem, the digest ends
+    with the line `Accounts with problems: <id> (<error>), ...`. Progress is logged per batch.
 
     Args:
         run_id: Identifier of the `runs` row opened by `run_pipeline`.
         todo: Mails to decide, in the order they should be sent to the swarm.
+        fetch: Fetch outcome, giving the per-account report.
         settings: Runtime settings (batch size, ad threshold).
         swarm: Batch runner that produces decisions.
         store: Persistence layer.
-        actions: Gmail actions, or None when nothing may touch Gmail.
+        providers: Providers by account id, or None when nothing may touch a mailbox.
         dry_run: When true, `_apply` only logs the planned actions.
 
     Returns:
         The `RunSummary` of the run, with the digest already stored on the run.
     """
     summary: RunSummary = RunSummary(run_id=run_id)
-    live: bool = actions is not None and not dry_run
-    if live:
-        actions.ensure_labels()
+    summary.accounts = {account_id: "ok" for account_id in fetch.synced}
+    summary.accounts.update(fetch.errors)
+    live: bool = providers is not None and not dry_run
+    active: ProviderSet | None = _prepare_providers(providers, summary) if live else None
+    attempted: set[str] = set()
 
     digests: list[str] = []
     all_ran: bool = True
@@ -352,16 +495,11 @@ def _execute_run(
         for decision in parsed.decisions:
             store.save_decision(run_id, decision)
             summary.processed += 1
-            _apply(
-                by_id[decision.mail_id],
-                decision,
-                settings,
-                store,
-                actions if live else None,
-                summary,
-                dry_run,
+            attempted.add(decision.mail_id)
+            applied: bool = _apply(
+                by_id[decision.mail_id], decision, settings, store, active, summary, dry_run
             )
-            if live:
+            if live and applied:
                 store.mark_applied(decision.mail_id)
         log.info(
             "batch %d/%d finished in %.1fs: %d decided, %d undecided",
@@ -374,16 +512,26 @@ def _execute_run(
 
     if live:
         for mail, decision in store.list_unapplied_decisions():
-            _apply(mail, decision, settings, store, actions, summary, dry_run=False)
-            store.mark_applied(mail.id)
+            if mail.id in attempted:
+                continue
+            if _apply(mail, decision, settings, store, active, summary, dry_run=False):
+                store.mark_applied(mail.id)
 
     if stop_message is not None:
         digests.insert(0, f"Run stopped: {stop_message}")
     summary.digest = "\n\n".join(digests) if todo else NO_NEW_MAIL
+    problems: dict[str, str] = {
+        account_id: outcome for account_id, outcome in summary.accounts.items() if outcome != "ok"
+    }
+    if problems:
+        listing: str = ", ".join(
+            f"{account_id} ({error})" for account_id, error in problems.items()
+        )
+        summary.digest += f"\nAccounts with problems: {listing}"
     status: str
     if stop_message is not None:
         status = "failed"
-    elif all_ran and summary.undecided == 0:
+    elif all_ran and summary.undecided == 0 and not problems:
         status = "ok"
     else:
         status = "partial"
@@ -392,19 +540,47 @@ def _execute_run(
     return summary
 
 
+def _prepare_providers(providers: ProviderSet | None, summary: RunSummary) -> ProviderSet:
+    """Prepare every provider once and keep the ones that are ready.
+
+    A provider whose `prepare` raises is left out. Its account reports `prepare failed: ...`
+    in `summary.accounts`, unless it already reports an earlier error.
+
+    Args:
+        providers: Providers by account id, or None.
+        summary: Run summary whose `accounts` report is updated in place.
+
+    Returns:
+        The providers that were prepared successfully.
+    """
+    active: ProviderSet = {}
+    for account_id, provider in (providers or {}).items():
+        try:
+            provider.prepare()
+        except Exception as error:
+            log.exception("prepare failed for account %s", account_id)
+            if summary.accounts.get(account_id, "ok") == "ok":
+                summary.accounts[account_id] = f"prepare failed: {describe_error(error)}"
+            continue
+        active[account_id] = provider
+    return active
+
+
 def _apply(
     mail: MailItem,
     decision: Decision,
     settings: Settings,
     store: Store,
-    actions: GmailActions | None,
+    providers: ProviderSet | None,
     summary: RunSummary,
     dry_run: bool,
-) -> None:
+) -> bool:
     """Apply one decision: label, star, unsubscribe gate and delete approvals.
 
-    With `actions` set, Gmail is changed. With `actions` None, nothing touches Gmail. In a
-    dry run each would-be Gmail change is logged as a `skipped` action named
+    With `providers` set, the provider of the mail's account is changed. When that account
+    is not in `providers`, the decision is logged as a `skipped` `apply` action and nothing
+    else happens. With `providers` None, nothing touches a mailbox. In a dry run each
+    would-be change is logged as a `skipped` action named
     `dry-run: <action>`, and unsubscribes are logged the same way. The unsubscribe gate
     (`evaluate_unsubscribe`) decides between an automatic unsubscribe, an approval, or
     nothing. Delete candidates always become a `delete` approval. Senders already in
@@ -415,13 +591,22 @@ def _apply(
         decision: The decision produced by the swarm.
         settings: Runtime settings (ad threshold for the unsubscribe gate).
         store: Persistence layer for approvals and the action log.
-        actions: Gmail actions, or None when nothing may touch Gmail.
+        providers: Active providers by account id, or None when nothing may touch a mailbox.
         summary: Run summary whose counters are updated in place.
         dry_run: When true, planned actions are logged instead of performed.
 
     Returns:
-        None.
+        True when the decision was applied (or planned), False when its account is not
+        available and the decision must stay unapplied.
     """
+    provider: MailProvider | None = None
+    if providers is not None:
+        provider = providers.get(mail.account_id)
+        if provider is None:
+            store.log_action(
+                mail.id, "apply", "skipped", f"account {mail.account_id} not available"
+            )
+            return False
 
     def plan(action: str) -> None:
         """Log one planned Gmail action when this is a dry run.
@@ -437,10 +622,10 @@ def _apply(
 
     if decision.flag_today:
         summary.flagged += 1
-    if actions:
-        actions.label_category(mail, decision.category)
+    if provider is not None:
+        provider.label_category(mail, decision.category)
         if decision.flag_today:
-            actions.flag_important(mail)
+            provider.flag_important(mail)
     else:
         plan("label_category")
         if decision.flag_today:
@@ -452,8 +637,8 @@ def _apply(
     if action == UnsubAction.AUTO:
         if store.was_unsubscribed(mail.account_id, mail.from_addr):
             store.log_action(mail.id, "unsubscribe", "skipped", "sender already unsubscribed")
-        elif actions:
-            if actions.unsubscribe(mail):
+        elif provider is not None:
+            if provider.unsubscribe(mail):
                 summary.auto_unsubscribed += 1
         else:
             plan("unsubscribe")
@@ -463,21 +648,28 @@ def _apply(
     if decision.delete_candidate:
         reason: str = decision.delete_reason or "flagged as delete candidate"
         summary.approvals_added += store.ensure_approval(mail.id, "delete", [reason])[1]
+    return True
 
 
 def resolve_approval(
-    store: Store, actions: GmailActions, approval_id: int, approve: bool
+    store: Store,
+    provider_for: Callable[[str], MailProvider] | None,
+    approval_id: int,
+    approve: bool,
 ) -> Approval:
-    """Approve or reject a pending approval and run its Gmail action when approved.
+    """Approve or reject a pending approval and run its action when approved.
 
-    The approval is claimed atomically, so two concurrent resolutions can never both run
-    the action. An approved approval ends `done` when the action worked and `failed`
-    otherwise, including when the mail is gone. It never stays `approved`, even when the
-    action raises.
+    When approving, the provider of the mail's account is looked up before the approval is
+    claimed, so a lookup error (unknown account, missing authorization) propagates and the
+    approval stays `pending`. A rejection never looks up a provider. The claim is atomic, so
+    two concurrent resolutions can never both run the action. An approved approval ends
+    `done` when the action worked and `failed` otherwise, including when the mail is gone.
+    It never stays `approved`, even when the action raises.
 
     Args:
         store: Persistence layer holding the approval and its mail.
-        actions: Gmail actions used to trash the mail or unsubscribe from the sender.
+        provider_for: Returns the provider of an account id, raising when it is unavailable.
+            May be None for a rejection.
         approval_id: Identifier of the approval to resolve.
         approve: True to approve and perform the action, False to reject.
 
@@ -486,23 +678,30 @@ def resolve_approval(
 
     Raises:
         KeyError: If the approval does not exist.
-        ValueError: If the approval is not pending.
+        ValueError: If the approval is not pending, or an approval needs a provider
+            lookup that was not given.
+        Exception: Whatever `provider_for` raises when approving.
     """
     approval: Approval | None = store.get_approval(approval_id)
     if approval is None:
         raise KeyError(f"approval {approval_id} not found")
+    mail: MailItem | None = store.get_mail(approval.mail_id)
+    provider: MailProvider | None = None
+    if approve and mail is not None:
+        if provider_for is None:
+            raise ValueError("approving needs a provider lookup")
+        provider = provider_for(mail.account_id)
     if not store.claim_approval(approval_id, "approved" if approve else "rejected"):
         raise ValueError(f"approval {approval_id} is not pending")
     if approve:
         succeeded: bool = False
         try:
-            mail: MailItem | None = store.get_mail(approval.mail_id)
-            if mail is None:
+            if provider is None:
                 succeeded = False
             elif approval.kind == "delete":
-                succeeded = actions.trash(mail)
+                succeeded = provider.trash(mail)
             else:
-                succeeded = actions.unsubscribe(mail, allow_get=True)
+                succeeded = provider.unsubscribe(mail, allow_get=True)
         finally:
             store.resolve_approval(approval_id, "done" if succeeded else "failed")
     return store.get_approval(approval_id)

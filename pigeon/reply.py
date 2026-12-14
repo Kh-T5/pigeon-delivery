@@ -9,7 +9,7 @@ from collections.abc import Iterator
 import anthropic
 
 from pigeon.agents.provision import PigeonIds
-from pigeon.gmail.actions import GmailActions
+from pigeon.providers.base import MailProvider
 from pigeon.store import Store
 from pigeon.swarm.run import BETA, deny_confirmations, session_budget
 from pigeon.swarm.schema import Decision, MailItem
@@ -30,8 +30,18 @@ def extract_draft(text: str) -> str | None:
     return blocks[-1].strip() if blocks else None
 
 
-def save_draft(actions: GmailActions, mail: MailItem, body: str) -> str | None:
-    return actions.create_draft(mail, body, "", mail.thread_id)
+def save_draft(provider: MailProvider, reply_to: MailItem, body: str) -> str | None:
+    """Save a reply as a draft in the account of a provider. The reply is never sent.
+
+    Args:
+        provider: Provider of the account that receives the draft.
+        reply_to: The mail being answered.
+        body: Plain-text reply body.
+
+    Returns:
+        The provider draft id, or None when the draft could not be saved.
+    """
+    return provider.create_draft(reply_to, body)
 
 
 def build_context(mail: MailItem, decision: Decision | None, message: str) -> str:

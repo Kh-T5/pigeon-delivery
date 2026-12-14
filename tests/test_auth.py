@@ -1,5 +1,6 @@
 import os
 import stat
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -88,20 +89,41 @@ def test_token_written_0600(tmp_path):
     assert stat.S_IMODE(new.stat().st_mode) == 0o600
 
 
-def test_api_maps_auth_required_to_503(tmp_path, monkeypatch):
+def test_api_maps_auth_required_to_503(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The API answers 503 with the auth message when Gmail is not authorized.
+
+    Args:
+        tmp_path: Pytest temporary directory holding the settings files.
+        monkeypatch: Pytest fixture used to replace `get_service`.
+
+    Returns:
+        None.
+    """
     from fastapi import HTTPException
 
     from pigeon.api import build_deps
 
-    def expired(settings, interactive=False):
+    def expired(settings: Settings, interactive: bool = False) -> None:
+        """Fail like an expired token, and check the call is non-interactive.
+
+        Args:
+            settings: Runtime settings.
+            interactive: Whether the OAuth flow may start.
+
+        Returns:
+            None.
+
+        Raises:
+            AuthRequired: Always.
+        """
         assert interactive is False
         raise auth.AuthRequired()
 
     monkeypatch.setattr(auth, "get_service", expired)
-    s = _settings(tmp_path)
-    deps = build_deps(Settings(**{**s.__dict__, "db_path": tmp_path / "p.db"}))
+    base_settings: Settings = _settings(tmp_path)
+    deps = build_deps(Settings(**{**base_settings.__dict__, "db_path": tmp_path / "p.db"}))
     with pytest.raises(HTTPException) as exc:
-        deps.actions()
+        deps.provider_for("gmail")
     assert exc.value.status_code == 503 and exc.value.detail == "run `pigeon auth` first"
 
 

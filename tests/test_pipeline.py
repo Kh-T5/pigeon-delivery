@@ -1,23 +1,65 @@
 import json
 import logging
+import threading
+import time
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from pigeon.config import Settings
-from pigeon.pipeline import fetch_for_run, resolve_approval, run_pipeline
+from pigeon.pipeline import (
+    FetchResult,
+    RunInProgress,
+    RunSummary,
+    fetch_for_run,
+    fetch_window,
+    fill_sent_signals,
+    resolve_approval,
+    run_pipeline,
+)
+from pigeon.providers.base import MailProvider
 from pigeon.store import Store
 from pigeon.swarm.run import ParsedBatch, SwarmAccountError
 from pigeon.swarm.schema import Category, Decision, MailItem
 
 FIXTURE = Path(__file__).parent / "fixtures" / "inbox.json"
+NOW = datetime(2026, 12, 8, 18, tzinfo=UTC)
 
 
 def load_mails() -> list[MailItem]:
+    """Load the fixture mails.
+
+    Returns:
+        The mails.
+    """
     return [MailItem.model_validate(x) for x in json.loads(FIXTURE.read_text())]
 
 
-def dec(mail_id, category, priority=10, flag=False, ad=0.0, ver=None, delete=None):
+def dec(
+    mail_id: str,
+    category: Category,
+    priority: int = 10,
+    flag: bool = False,
+    ad: float = 0.0,
+    ver: float | None = None,
+    delete: str | None = None,
+) -> Decision:
+    """Build a decision with the given category and flags.
+
+    Args:
+        mail_id: Account-scoped mail id.
+        category: Decision category.
+        priority: Decision priority.
+        flag: Whether the decision flags the mail.
+        ad: Triage ad confidence.
+        ver: Verifier ad confidence.
+        delete: Delete reason, or None.
+
+    Returns:
+        The decision.
+    """
     return Decision(
         mail_id=mail_id,
         category=category,
@@ -50,13 +92,38 @@ CANNED = {
 
 
 class FakeSwarm:
-    def __init__(self, skip=(), fail_on_call=None, account_error_on_call=None):
+    """Swarm fake returning canned decisions, with configurable failures."""
+
+    def __init__(
+        self,
+        skip: Iterable[str] = (),
+        fail_on_call: int | None = None,
+        account_error_on_call: int | None = None,
+    ) -> None:
+        """Init.
+
+        Args:
+            skip: Mail ids the swarm leaves undecided.
+            fail_on_call: Number of the call that raises a generic error.
+            account_error_on_call: Number of the call that raises an account error.
+
+        Returns:
+            None.
+        """
         self.skip = set(skip)
         self.calls = []
         self.fail_on_call = fail_on_call
         self.account_error_on_call = account_error_on_call
 
-    def run_batch(self, mails):
+    def run_batch(self, mails: list[MailItem]) -> ParsedBatch:
+        """Return the canned decisions of a batch, or raise as configured.
+
+        Args:
+            mails: Mails involved.
+
+        Returns:
+            The parsed batch.
+        """
         self.calls.append([m.id for m in mails])
         if self.fail_on_call == len(self.calls):
             raise RuntimeError("boom")
@@ -70,14 +137,104 @@ class FakeSwarm:
         )
 
 
-class FakeActions:
-    def __init__(self, store, trash_ok=True):
-        self.store = store
-        self.trash_ok = trash_ok
-        self.calls = []
+class FakeProvider:
+    """Hand-written provider fake that records every call.
 
-    def ensure_labels(self):
-        self.calls.append(("ensure_labels",))
+    Attributes:
+        account_id: Account served by this provider.
+        calls: Calls received by this provider, as tuples.
+        shared_calls: Calls received by every provider of the fleet, in order.
+        fetch_calls: Pairs of look-back hours and maximum results of each fetch.
+        mails: Mails returned by `fetch_recent`.
+        fetch_error: Exception raised by `fetch_recent` when set.
+        sent_to: Addresses this account has sent to.
+        sent_error: Exception raised by `has_sent_to` when set.
+        prepare_error: Exception raised by `prepare` when set.
+        trash_ok: Outcome returned by `trash`.
+        trash_hook: Called with the mail before `trash` records its call.
+        label_hook: Called with the mail before `label_category` records its call.
+    """
+
+    def __init__(self, account_id: str, store: Store, shared_calls: list[tuple]) -> None:
+        """Build a provider with no failures configured.
+
+        Args:
+            account_id: Account served by this provider.
+            store: Store updated when a sender is unsubscribed.
+            shared_calls: List shared by the fleet that records calls in order.
+        """
+        self.account_id: str = account_id
+        self.store: Store = store
+        self.calls: list[tuple] = []
+        self.shared_calls: list[tuple] = shared_calls
+        self.fetch_calls: list[tuple[int, int]] = []
+        self.mails: list[MailItem] = []
+        self.fetch_error: Exception | None = None
+        self.sent_to: set[str] = set()
+        self.sent_error: Exception | None = None
+        self.prepare_error: Exception | None = None
+        self.trash_ok: bool = True
+        self.trash_hook: Callable[[MailItem], None] | None = None
+        self.label_hook: Callable[[MailItem], None] | None = None
+
+    def record(self, call: tuple) -> None:
+        """Record a call on this provider and on the fleet.
+
+        Args:
+            call: The call as a tuple.
+
+        Returns:
+            None.
+        """
+        self.calls.append(call)
+        self.shared_calls.append(call)
+
+    def fetch_recent(self, lookback_hours: int, max_results: int) -> list[MailItem]:
+        """Record the fetch window and return the configured mails.
+
+        Args:
+            lookback_hours: Requested look-back.
+            max_results: Requested maximum.
+
+        Returns:
+            The configured mails.
+
+        Raises:
+            Exception: The configured fetch error.
+        """
+        self.fetch_calls.append((lookback_hours, max_results))
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        return list(self.mails)
+
+    def has_sent_to(self, address: str) -> bool:
+        """Tell whether the account sent to an address.
+
+        Args:
+            address: Address to look up.
+
+        Returns:
+            True when the address is configured as sent to.
+
+        Raises:
+            Exception: The configured sent error.
+        """
+        if self.sent_error is not None:
+            raise self.sent_error
+        return address in self.sent_to
+
+    def prepare(self) -> None:
+        """Record a prepare call.
+
+        Returns:
+            None.
+
+        Raises:
+            Exception: The configured prepare error.
+        """
+        if self.prepare_error is not None:
+            raise self.prepare_error
+        self.record(("prepare", self.account_id))
 
     def label_category(self, mail: MailItem, category: Category) -> bool:
         """Record a label call.
@@ -89,7 +246,9 @@ class FakeActions:
         Returns:
             Always True.
         """
-        self.calls.append(("label", mail.id))
+        if self.label_hook is not None:
+            self.label_hook(mail)
+        self.record(("label", mail.id))
         return True
 
     def flag_important(self, mail: MailItem) -> bool:
@@ -101,7 +260,7 @@ class FakeActions:
         Returns:
             Always True.
         """
-        self.calls.append(("flag", mail.id))
+        self.record(("flag", mail.id))
         return True
 
     def unsubscribe(self, mail: MailItem, allow_get: bool = False) -> bool:
@@ -114,7 +273,7 @@ class FakeActions:
         Returns:
             Always True.
         """
-        self.calls.append(("unsub", mail.id, allow_get))
+        self.record(("unsub", mail.id, allow_get))
         self.store.mark_unsubscribed(mail.account_id, mail.from_addr)
         return True
 
@@ -127,12 +286,82 @@ class FakeActions:
         Returns:
             The configured trash outcome.
         """
-        self.calls.append(("trash", mail.id))
+        if self.trash_hook is not None:
+            self.trash_hook(mail)
+        self.record(("trash", mail.id))
         return self.trash_ok
+
+    def create_draft(self, reply_to: MailItem, body: str) -> str | None:
+        """Return a fixed draft id.
+
+        Args:
+            reply_to: Mail being answered.
+            body: Reply body.
+
+        Returns:
+            A fixed id.
+        """
+        return "draft"
+
+
+class Fleet(dict):
+    """The two fake providers `work` and `home`, sharing one call list.
+
+    Attributes:
+        calls: Every call received by any provider, in order.
+    """
+
+    def __init__(self, store: Store, trash_ok: bool = True) -> None:
+        """Build the `work` and `home` providers.
+
+        Args:
+            store: Store updated when a sender is unsubscribed.
+            trash_ok: Outcome returned by every `trash`.
+        """
+        super().__init__()
+        self.calls: list[tuple] = []
+        for account_id in ("work", "home"):
+            provider: FakeProvider = FakeProvider(account_id, store, self.calls)
+            provider.trash_ok = trash_ok
+            self[account_id] = provider
+
+    def lookup(self, account_id: str) -> MailProvider:
+        """Return the provider of an account, like `Deps.provider_for`.
+
+        Args:
+            account_id: Account identifier.
+
+        Returns:
+            The provider.
+        """
+        return self[account_id]
+
+
+def load_fetch(synced: tuple[str, ...] = ("work", "home")) -> FetchResult:
+    """Build the fetch result of the fixture mails.
+
+    Args:
+        synced: Accounts reported as fetched successfully.
+
+    Returns:
+        The fetch result without errors.
+    """
+    return FetchResult(
+        mails=load_mails(), synced={account_id: NOW for account_id in synced}, errors={}
+    )
+
+
+def empty_fetch() -> FetchResult:
+    """Build a fetch result without mails, accounts or errors.
+
+    Returns:
+        The empty fetch result.
+    """
+    return FetchResult(mails=[], synced={}, errors={})
 
 
 @pytest.fixture(autouse=True)
-def run_from_tmp_dir(tmp_path, monkeypatch):
+def run_from_tmp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Run each test from its temporary directory, so a default `dry_runs/` never lands in the repo.
 
     Args:
@@ -146,11 +375,27 @@ def run_from_tmp_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path: Path) -> Store:
+    """Build a store on a temporary file.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        The store.
+    """
     return Store(tmp_path / "p.db")
 
 
-def kinds(store):
+def kinds(store: Store) -> list[tuple[str, str]]:
+    """List the pending approvals as sorted (mail id, kind) pairs.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        The pairs.
+    """
     return sorted((a.mail_id, a.kind) for a in store.list_approvals())
 
 
@@ -164,13 +409,13 @@ def test_dry_run_leaves_real_store_untouched(store: Store, tmp_path: Path) -> No
     Returns:
         None.
     """
-    actions = FakeActions(store)
+    actions = Fleet(store)
     s = run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=actions,
+        providers=actions,
         dry_run=True,
     )
     assert actions.calls == []
@@ -206,27 +451,35 @@ def test_live_run_reports_no_dry_run_store(store: Store, tmp_path: Path) -> None
     """
     s = run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=FakeActions(store),
+        providers=Fleet(store),
         dry_run=False,
     )
     assert s.dry_run_store == ""
     assert not (tmp_path / "dry_runs").exists()
 
 
-def test_live_run_flags_and_auto_unsubscribes_only_gated(store):
-    actions = FakeActions(store)
+def test_live_run_flags_and_auto_unsubscribes_only_gated(store: Store) -> None:
+    """Live run flags and auto unsubscribes only gated.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    actions = Fleet(store)
     s = run_pipeline(
         settings=Settings(),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=actions,
+        providers=actions,
         dry_run=False,
     )
-    assert actions.calls[0] == ("ensure_labels",)
+    assert actions.calls[0] == ("prepare", "work")
     assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["home:m09", "home:m10"]
     assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["work:m01", "work:m02"]
     assert sum(c[0] == "label" for c in actions.calls) == 12
@@ -241,21 +494,29 @@ def test_live_run_flags_and_auto_unsubscribes_only_gated(store):
     assert reasons["work:m06"] == ["stale build notification"]
 
 
-def test_rerun_is_idempotent(store):
-    actions = FakeActions(store)
+def test_rerun_is_idempotent(store: Store) -> None:
+    """Rerun is idempotent.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    actions = Fleet(store)
     kw = {
         "settings": Settings(),
-        "mails": load_mails(),
+        "fetch": load_fetch(),
         "swarm": FakeSwarm(),
         "store": store,
-        "actions": actions,
+        "providers": actions,
         "dry_run": False,
     }
     run_pipeline(**kw)
     before = len(actions.calls)
     s = run_pipeline(**kw)
     assert s.processed == 0
-    assert [c for c in actions.calls[before:] if c[0] != "ensure_labels"] == []
+    assert [c for c in actions.calls[before:] if c[0] != "prepare"] == []
 
 
 def test_auto_with_already_unsubscribed_sender_is_skipped(store: Store) -> None:
@@ -268,13 +529,13 @@ def test_auto_with_already_unsubscribed_sender_is_skipped(store: Store) -> None:
         None.
     """
     store.mark_unsubscribed("home", "promo@dealzone.example.com")
-    actions = FakeActions(store)
+    actions = Fleet(store)
     run_pipeline(
         settings=Settings(),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=actions,
+        providers=actions,
         dry_run=False,
     )
     assert [call[1] for call in actions.calls if call[0] == "unsub"] == ["home:m10"]
@@ -284,14 +545,22 @@ def test_auto_with_already_unsubscribed_sender_is_skipped(store: Store) -> None:
     )
 
 
-def test_undecided_mails_get_no_actions(store):
-    actions = FakeActions(store)
+def test_undecided_mails_get_no_actions(store: Store) -> None:
+    """Undecided mails get no actions.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    actions = Fleet(store)
     s = run_pipeline(
         settings=Settings(),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(skip={"work:m01", "home:m09"}),
         store=store,
-        actions=actions,
+        providers=actions,
         dry_run=False,
     )
     assert s.undecided == 2 and s.processed == 10
@@ -299,14 +568,23 @@ def test_undecided_mails_get_no_actions(store):
     assert not store.is_decided("work:m01")
 
 
-def test_failed_batch_is_marked_undecided_and_run_is_partial(store, tmp_path):
+def test_failed_batch_is_marked_undecided_and_run_is_partial(store: Store, tmp_path: Path) -> None:
+    """Failed batch is marked undecided and run is partial.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     swarm = FakeSwarm(fail_on_call=1)
     s = run_pipeline(
         settings=Settings(batch_size=6, dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=swarm,
         store=store,
-        actions=None,
+        providers=None,
         dry_run=True,
     )
     assert len(swarm.calls) == 2
@@ -316,26 +594,52 @@ def test_failed_batch_is_marked_undecided_and_run_is_partial(store, tmp_path):
     assert dry.get_mail("work:m01") is not None and not dry.is_decided("work:m01")
 
 
-def _pending(store, mail_id, kind):
+def _pending(store: Store, mail_id: str, kind: str) -> int:
+    """Add a pending approval.
+
+    Args:
+        store: The store fixture.
+        mail_id: Account-scoped mail id.
+        kind: Approval kind.
+
+    Returns:
+        The approval id.
+    """
     return store.add_approval(mail_id, kind, ["why"])
 
 
-def test_approve_delete_trashes_and_marks_done(store):
+def test_approve_delete_trashes_and_marks_done(store: Store) -> None:
+    """Approve delete trashes and marks done.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     for m in load_mails():
         store.upsert_mail(m)
-    actions = FakeActions(store)
+    actions = Fleet(store)
     aid = _pending(store, "work:m06", "delete")
-    a = resolve_approval(store, actions, aid, True)
+    a = resolve_approval(store, actions.lookup, aid, True)
     assert a.status == "done" and ("trash", "work:m06") in actions.calls
     with pytest.raises(ValueError):
-        resolve_approval(store, actions, aid, True)
+        resolve_approval(store, actions.lookup, aid, True)
 
 
-def test_approve_unsubscribe_allows_get(store):
+def test_approve_unsubscribe_allows_get(store: Store) -> None:
+    """Approve unsubscribe allows get.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     for m in load_mails():
         store.upsert_mail(m)
-    actions = FakeActions(store)
-    a = resolve_approval(store, actions, _pending(store, "home:m11", "unsubscribe"), True)
+    actions = Fleet(store)
+    a = resolve_approval(store, actions.lookup, _pending(store, "home:m11", "unsubscribe"), True)
     assert a.status == "done" and ("unsub", "home:m11", True) in actions.calls
 
 
@@ -348,62 +652,164 @@ def test_approval_on_missing_mail_marks_failed(store: Store) -> None:
     Returns:
         None.
     """
-    actions = FakeActions(store, trash_ok=False)
+    actions = Fleet(store, trash_ok=False)
     for mail in load_mails():
         store.upsert_mail(mail)
     known_approval_id = _pending(store, "work:m06", "delete")
-    assert resolve_approval(store, actions, known_approval_id, True).status == "failed"
+    assert resolve_approval(store, actions.lookup, known_approval_id, True).status == "failed"
     missing_approval_id = _pending(store, "work:ghost", "delete")
-    assert resolve_approval(store, actions, missing_approval_id, True).status == "failed"
+    assert resolve_approval(store, actions.lookup, missing_approval_id, True).status == "failed"
 
 
-def test_reject_marks_rejected(store):
-    actions = FakeActions(store)
+def test_reject_marks_rejected(store: Store) -> None:
+    """Reject marks rejected.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    actions = Fleet(store)
     aid = _pending(store, "work:m06", "delete")
-    assert resolve_approval(store, actions, aid, False).status == "rejected"
+    assert resolve_approval(store, actions.lookup, aid, False).status == "rejected"
     assert actions.calls == []
 
 
-class FakeFetcher:
-    def __init__(self):
-        self.calls = []
+def test_new_account_backfills_while_known_account_is_incremental(store: Store) -> None:
+    """An account without a watermark backfills while a known account stays incremental.
 
-    def fetch_recent(self, lookback_hours, max_results):
-        self.calls.append((lookback_hours, max_results))
-        return []
+    Args:
+        store: The store fixture.
 
-
-def test_fetch_for_run_backfills_on_empty_store(store):
-    f = FakeFetcher()
-    fetch_for_run(f, store, Settings(backfill_max=77))
-    assert f.calls == [(720, 77)]
-
-
-def test_fetch_for_run_is_incremental_once_live_run_finished(store):
-    store.finish_run(store.start_run(dry_run=False), "ok", "")
-    f = FakeFetcher()
-    fetch_for_run(f, store, Settings(lookback_hours=12))
-    assert f.calls == [(12, 500)]
+    Returns:
+        None.
+    """
+    store.set_account_synced_at("home", NOW - timedelta(hours=3))
+    fleet: Fleet = Fleet(store)
+    fetch_for_run(fleet, store, Settings(lookback_hours=24, backfill_max=77), now=NOW)
+    assert fleet["home"].fetch_calls == [(24, 500)]
+    assert fleet["work"].fetch_calls == [(720, 77)]
 
 
-def test_fetch_for_run_backfills_until_first_live_run(store):
-    store.upsert_mail(load_mails()[0])
-    store.finish_run(store.start_run(dry_run=True), "ok", "")
-    f = FakeFetcher()
-    fetch_for_run(f, store, Settings(backfill_max=50, lookback_hours=12))
-    assert f.calls == [(720, 50)]
+def test_failed_account_does_not_block_others(store: Store) -> None:
+    """One provider raising is reported while the other account is fetched.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["work"].mails = [load_mails()[0]]
+    fleet["home"].fetch_error = RuntimeError("down")
+    result: FetchResult = fetch_for_run(fleet, store, Settings(), now=NOW)
+    assert [mail.id for mail in result.mails] == ["work:m01"]
+    assert result.errors == {"home": "RuntimeError: down"}
+    assert result.synced == {"work": NOW}
 
 
-def _dry_then_live(store, tmp_path):
-    swarm, actions = FakeSwarm(), FakeActions(store)
+def test_unavailable_accounts_reported_as_errors(store: Store) -> None:
+    """Accounts the caller could not build are merged into the errors.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    del fleet["home"]
+    result: FetchResult = fetch_for_run(
+        fleet, store, Settings(), now=NOW, unavailable={"home": "AuthRequired: run auth"}
+    )
+    assert result.errors == {"home": "AuthRequired: run auth"}
+    assert set(result.synced) == {"work"}
+
+
+def test_sent_signal_true_if_any_account_sent(store: Store) -> None:
+    """The sent signal is true when only another account sent to the sender.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["home"].sent_to = {"dana@acme-corp.example.com"}
+    mails: list[MailItem] = load_mails()[:2]
+    fill_sent_signals(mails, fleet)
+    assert [mail.signals.user_has_sent_to_sender for mail in mails] == [True, False]
+
+
+def test_sent_signal_fail_safe_on_provider_error(
+    store: Store, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider that raises makes the signal true and the error is logged.
+
+    Args:
+        store: The store fixture.
+        caplog: Pytest log capture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["work"].sent_error = RuntimeError("imap down")
+    mails: list[MailItem] = load_mails()[:1]
+    fill_sent_signals(mails, fleet)
+    assert mails[0].signals.user_has_sent_to_sender is True
+    assert "sent lookup failed for account work" in caplog.text
+
+
+def test_fetch_window_covers_gap_since_last_sync() -> None:
+    """The look-back widens to the gap since the watermark, capped at a month.
+
+    Returns:
+        None.
+    """
+    watermark: datetime = datetime(2026, 12, 1, 7, tzinfo=UTC)
+    settings: Settings = Settings(lookback_hours=24)
+    assert fetch_window(watermark, settings, watermark + timedelta(hours=50)) == (
+        "incremental",
+        50,
+        500,
+    )
+    assert fetch_window(watermark, settings, watermark + timedelta(hours=3))[1] == 24
+    assert fetch_window(watermark, settings, watermark + timedelta(days=90))[1] == 720
+    assert fetch_window(None, Settings(backfill_max=50), NOW) == ("backfill", 720, 50)
+
+
+def _dry_then_live(store: Store, tmp_path: Path) -> tuple[FakeSwarm, Fleet, RunSummary]:
+    """Run a dry run then a live run over the same mails.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        The swarm, the providers and the live run summary.
+    """
+    swarm, actions = FakeSwarm(), Fleet(store)
     settings = Settings(dry_run_dir=tmp_path / "dry_runs")
-    kw = {"settings": settings, "mails": load_mails(), "swarm": swarm, "store": store}
-    run_pipeline(**kw, actions=actions, dry_run=True)
-    live = run_pipeline(**kw, actions=actions, dry_run=False)
+    kw = {"settings": settings, "fetch": load_fetch(), "swarm": swarm, "store": store}
+    run_pipeline(**kw, providers=actions, dry_run=True)
+    live = run_pipeline(**kw, providers=actions, dry_run=False)
     return swarm, actions, live
 
 
-def test_dry_run_then_live_applies_actions(store, tmp_path):
+def test_dry_run_then_live_applies_actions(store: Store, tmp_path: Path) -> None:
+    """Dry run then live applies actions.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     swarm, actions, live = _dry_then_live(store, tmp_path)
     assert len(swarm.calls) == 2
     assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["work:m01", "work:m02"]
@@ -417,21 +823,30 @@ def test_dry_run_then_live_applies_actions(store, tmp_path):
     assert store.list_unapplied_decisions() == []
 
 
-def test_live_run_does_not_reapply(store, tmp_path):
+def test_live_run_does_not_reapply(store: Store, tmp_path: Path) -> None:
+    """Live run does not reapply.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     _, actions, _ = _dry_then_live(store, tmp_path)
     before = len(actions.calls)
     run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=actions,
+        providers=actions,
         dry_run=False,
     )
-    assert [c for c in actions.calls[before:] if c[0] != "ensure_labels"] == []
+    assert [c for c in actions.calls[before:] if c[0] != "prepare"] == []
 
 
-def test_resolved_approval_not_recreated_by_live_run(store):
+def test_resolved_approval_not_recreated_by_live_run(store: Store) -> None:
     """A rejected approval is not recreated when unapplied decisions are applied again.
 
     Unapplied decisions only remain after a live run that crashed mid-apply, so the test
@@ -443,76 +858,127 @@ def test_resolved_approval_not_recreated_by_live_run(store):
     Returns:
         None.
     """
-    actions = FakeActions(store)
-    kw = {"settings": Settings(), "mails": load_mails(), "swarm": FakeSwarm(), "store": store}
-    run_pipeline(**kw, actions=actions, dry_run=False)
+    actions = Fleet(store)
+    kw = {"settings": Settings(), "fetch": load_fetch(), "swarm": FakeSwarm(), "store": store}
+    run_pipeline(**kw, providers=actions, dry_run=False)
     for approval in store.list_approvals():
-        resolve_approval(store, actions, approval.id, False)
+        resolve_approval(store, actions.lookup, approval.id, False)
     store.db.execute("UPDATE decisions SET applied = 0")
     store.db.commit()
-    live = run_pipeline(**kw, actions=actions, dry_run=False)
+    live = run_pipeline(**kw, providers=actions, dry_run=False)
     assert store.list_approvals() == []
     assert live.approvals_added == 0
 
 
-def test_digest_not_blank_after_rerun(store):
-    kw = {"settings": Settings(), "mails": load_mails(), "swarm": FakeSwarm(), "store": store}
-    run_pipeline(**kw, actions=FakeActions(store), dry_run=False)
-    s = run_pipeline(**kw, actions=FakeActions(store), dry_run=False)
+def test_digest_not_blank_after_rerun(store: Store) -> None:
+    """Digest not blank after rerun.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    kw = {"settings": Settings(), "fetch": load_fetch(), "swarm": FakeSwarm(), "store": store}
+    run_pipeline(**kw, providers=Fleet(store), dry_run=False)
+    s = run_pipeline(**kw, providers=Fleet(store), dry_run=False)
     assert s.digest == "No new mail since the last run."
     assert store.latest_run().digest == "No new mail since the last run."
 
 
-def test_all_undecided_batch_marks_partial(store):
+def test_all_undecided_batch_marks_partial(store: Store) -> None:
+    """All undecided batch marks partial.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     ids = {m.id for m in load_mails()}
     s = run_pipeline(
         settings=Settings(),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(skip=ids),
         store=store,
-        actions=FakeActions(store),
+        providers=Fleet(store),
         dry_run=False,
     )
     assert s.undecided == 12
     assert store.latest_run().status == "partial"
 
 
-def test_partial_live_run_keeps_backfill(store):
+def test_partial_live_run_still_advances_watermarks(store: Store) -> None:
+    """Partial live run still advances watermarks.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     run_pipeline(
         settings=Settings(),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(skip={"work:m01"}),
         store=store,
-        actions=FakeActions(store),
+        providers=Fleet(store),
         dry_run=False,
     )
     assert store.latest_run().status == "partial"
-    f = FakeFetcher()
-    fetch_for_run(f, store, Settings(backfill_max=50))
-    assert f.calls == [(720, 50)]
+    assert store.get_account_synced_at("work") == NOW
 
 
-def test_undecided_mails_retried_next_run(store):
-    kw = {"settings": Settings(), "store": store, "actions": FakeActions(store), "dry_run": False}
-    run_pipeline(**kw, mails=load_mails(), swarm=FakeSwarm(skip={"work:m01", "work:m03"}))
+def test_undecided_mails_retried_next_run(store: Store) -> None:
+    """Undecided mails retried next run.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    kw = {"settings": Settings(), "store": store, "providers": Fleet(store), "dry_run": False}
+    run_pipeline(**kw, fetch=load_fetch(), swarm=FakeSwarm(skip={"work:m01", "work:m03"}))
     swarm = FakeSwarm()
-    s = run_pipeline(**kw, mails=[], swarm=swarm)
-    assert swarm.calls == [["work:m03", "work:m01"]]  # newest first, oldest last
+    s = run_pipeline(**kw, fetch=empty_fetch(), swarm=swarm)
+    assert swarm.calls == [["work:m03", "work:m01"]]
     assert s.processed == 2 and store.is_decided("work:m01")
 
 
-def test_crash_marks_run_failed(store):
-    class Boom(FakeActions):
-        def ensure_labels(self):
-            raise RuntimeError("labels exploded")
+def test_crash_marks_run_failed(store: Store) -> None:
+    """A provider that raises while applying fails the run and the error is recorded.
 
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+
+    def explode(mail: MailItem) -> None:
+        """Raise on every label call.
+
+        Args:
+            mail: The mail being labelled.
+
+        Returns:
+            None.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("labels exploded")
+
+    fleet: Fleet = Fleet(store)
+    fleet["work"].label_hook = explode
     with pytest.raises(RuntimeError):
         run_pipeline(
             settings=Settings(),
-            mails=load_mails(),
+            fetch=load_fetch(),
             swarm=FakeSwarm(),
             store=store,
-            actions=Boom(store),
+            providers=fleet,
             dry_run=False,
         )
     run = store.latest_run()
@@ -520,25 +986,31 @@ def test_crash_marks_run_failed(store):
     assert "labels exploded" in run.digest
 
 
-def test_double_approve_runs_action_once(store):
-    import threading
-    import time
+def test_double_approve_runs_action_once(store: Store) -> None:
+    """Double approve runs action once.
 
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     for m in load_mails():
         store.upsert_mail(m)
 
-    class Slow(FakeActions):
-        def trash(self, mail_id):
-            time.sleep(0.05)
-            return super().trash(mail_id)
-
-    actions = Slow(store)
+    actions = Fleet(store)
+    actions["work"].trash_hook = lambda mail: time.sleep(0.05)
     aid = _pending(store, "work:m06", "delete")
     results = []
 
-    def approve():
+    def approve() -> None:
+        """Approve the delete approval and record the outcome.
+
+        Returns:
+            None.
+        """
         try:
-            results.append(resolve_approval(store, actions, aid, True).status)
+            results.append(resolve_approval(store, actions.lookup, aid, True).status)
         except ValueError:
             results.append("not pending")
 
@@ -551,39 +1023,74 @@ def test_double_approve_runs_action_once(store):
     assert sorted(results) == ["done", "not pending"]
 
 
-def test_approve_action_exception_marks_failed(store):
+def test_approve_action_exception_marks_failed(store: Store) -> None:
+    """Approve action exception marks failed.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     for m in load_mails():
         store.upsert_mail(m)
 
-    class Broken(FakeActions):
-        def trash(self, mail_id):
-            raise RuntimeError("no gmail")
+    def broken(mail: MailItem) -> None:
+        """Raise on every trash call.
 
+        Args:
+            mail: The mail being trashed.
+
+        Returns:
+            None.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("no gmail")
+
+    fleet: Fleet = Fleet(store)
+    fleet["work"].trash_hook = broken
     aid = _pending(store, "work:m06", "delete")
     with pytest.raises(RuntimeError):
-        resolve_approval(store, Broken(store), aid, True)
+        resolve_approval(store, fleet.lookup, aid, True)
     assert store.get_approval(aid).status == "failed"
 
 
-def test_refuses_when_run_in_progress(store, tmp_path):
-    from pigeon.pipeline import RunInProgress
+def test_refuses_when_run_in_progress(store: Store, tmp_path: Path) -> None:
+    """Refuses when run in progress.
 
-    store.start_run(dry_run=False)  # e.g. a cron run in another process
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    store.start_run(dry_run=False)
     swarm = FakeSwarm()
     with pytest.raises(RunInProgress):
         run_pipeline(
             settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-            mails=load_mails(),
+            fetch=load_fetch(),
             swarm=swarm,
             store=store,
-            actions=None,
+            providers=None,
             dry_run=True,
         )
     assert swarm.calls == []
     assert store.has_running_run()
 
 
-def test_stale_running_run_is_ignored(store):
+def test_stale_running_run_is_ignored(store: Store) -> None:
+    """Stale running run is ignored.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     from datetime import UTC, datetime, timedelta
 
     run = store.start_run(dry_run=False)
@@ -592,33 +1099,29 @@ def test_stale_running_run_is_ignored(store):
     assert not store.has_running_run()
 
 
-def test_cli_run_refuses_when_run_in_progress(tmp_path, monkeypatch):
+def test_cli_run_refuses_when_run_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cli run refuses when run in progress.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to patch the environment.
+
+    Returns:
+        None.
+    """
     from pigeon.cli import main
 
     db = tmp_path / "cli.db"
     Store(db).start_run(dry_run=False)
     monkeypatch.setenv("PIGEON_DB_PATH", str(db))
     monkeypatch.setattr(
-        "pigeon.cli._service_and_settings", lambda s: pytest.fail("must not touch Gmail")
+        "pigeon.cli._interim_provider", lambda s: pytest.fail("must not touch Gmail")
     )
     with pytest.raises(SystemExit) as exc:
         main(["run"])
     assert "run already in progress" in str(exc.value.code)
-
-
-def test_fetch_window_covers_gap_since_last_run(store):
-    from datetime import UTC, datetime, timedelta
-
-    t0 = datetime(2026, 12, 1, 7, tzinfo=UTC)
-    run = store.start_run(dry_run=False)
-    store.finish_run(run, "ok", "")
-    store.db.execute("UPDATE runs SET started_at=? WHERE id=?", (t0.isoformat(), run))
-    assert store.last_ok_live_run_started_at() == t0
-    f = FakeFetcher()
-    fetch_for_run(f, store, Settings(lookback_hours=24), now=t0 + timedelta(hours=50))
-    fetch_for_run(f, store, Settings(lookback_hours=24), now=t0 + timedelta(hours=3))
-    fetch_for_run(f, store, Settings(lookback_hours=24), now=t0 + timedelta(days=90))
-    assert f.calls == [(50, 500), (24, 500), (720, 500)]
 
 
 def test_dry_run_keeps_only_newest_stores(
@@ -640,12 +1143,12 @@ def test_dry_run_keeps_only_newest_stores(
     settings = Settings(dry_run_dir=dry_dir, dry_run_keep=2)
     written: list[Path] = []
     for _ in range(3):
-        summary = run_pipeline(
+        summary: RunSummary = run_pipeline(
             settings=settings,
-            mails=load_mails(),
+            fetch=load_fetch(),
             swarm=FakeSwarm(),
             store=store,
-            actions=None,
+            providers=None,
             dry_run=True,
         )
         written.append(Path(summary.dry_run_store))
@@ -667,19 +1170,19 @@ def test_dry_run_on_populated_store_skips_decided_mails(store: Store, tmp_path: 
     """
     run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=FakeActions(store),
+        providers=Fleet(store),
         dry_run=False,
     )
     swarm = FakeSwarm()
-    summary = run_pipeline(
+    summary: RunSummary = run_pipeline(
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=swarm,
         store=store,
-        actions=FakeActions(store),
+        providers=Fleet(store),
         dry_run=True,
     )
     assert swarm.calls == []
@@ -688,14 +1191,23 @@ def test_dry_run_on_populated_store_skips_decided_mails(store: Store, tmp_path: 
     assert Path(summary.dry_run_store).is_file()
 
 
-def test_account_error_stops_run_and_marks_rest_undecided(store, tmp_path):
+def test_account_error_stops_run_and_marks_rest_undecided(store: Store, tmp_path: Path) -> None:
+    """Account error stops run and marks rest undecided.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     swarm = FakeSwarm(account_error_on_call=2)
-    summary = run_pipeline(
+    summary: RunSummary = run_pipeline(
         settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=swarm,
         store=store,
-        actions=FakeActions(store),
+        providers=Fleet(store),
         dry_run=False,
     )
     assert len(swarm.calls) == 2
@@ -710,14 +1222,23 @@ def test_account_error_stops_run_and_marks_rest_undecided(store, tmp_path):
     assert summary.status == "failed"
 
 
-def test_account_error_on_first_batch_sends_no_further_batch(store, tmp_path):
+def test_account_error_on_first_batch_sends_no_further_batch(store: Store, tmp_path: Path) -> None:
+    """Account error on first batch sends no further batch.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     swarm = FakeSwarm(account_error_on_call=1)
-    summary = run_pipeline(
+    summary: RunSummary = run_pipeline(
         settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=swarm,
         store=store,
-        actions=None,
+        providers=None,
         dry_run=True,
     )
     assert len(swarm.calls) == 1
@@ -725,24 +1246,294 @@ def test_account_error_on_first_batch_sends_no_further_batch(store, tmp_path):
     assert Store(Path(summary.dry_run_store)).latest_run().status == "failed"
 
 
-def test_fetch_for_run_logs_window_and_count(store, caplog):
+def test_fetch_for_run_logs_window_and_count(
+    store: Store, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fetch for run logs window and count.
+
+    Args:
+        store: The store fixture.
+        caplog: Pytest log capture.
+
+    Returns:
+        None.
+    """
     caplog.set_level(logging.INFO, logger="pigeon")
-    fetch_for_run(FakeFetcher(), store, Settings(backfill_max=77))
-    assert "fetching mails: backfill, last 720 hours, at most 77" in caplog.text
+    fetch_for_run(Fleet(store), store, Settings(backfill_max=77), now=NOW)
+    assert "fetching mails: backfill, last 720 hours, at most 77 (account work)" in caplog.text
     assert "fetched 0 mails in" in caplog.text
 
 
-def test_run_logs_batch_progress(store, tmp_path, caplog):
+def test_run_logs_batch_progress(
+    store: Store, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Run logs batch progress.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+        caplog: Pytest log capture.
+
+    Returns:
+        None.
+    """
     caplog.set_level(logging.INFO, logger="pigeon")
     run_pipeline(
         settings=Settings(batch_size=5, dry_run_dir=tmp_path / "dry_runs"),
-        mails=load_mails(),
+        fetch=load_fetch(),
         swarm=FakeSwarm(),
         store=store,
-        actions=None,
+        providers=None,
         dry_run=True,
     )
     assert "batch 1/3 started (5 mails)" in caplog.text
     assert "batch 1/3 finished in" in caplog.text and ": 5 decided, 0 undecided" in caplog.text
     assert "batch 3/3 started (2 mails)" in caplog.text
     assert "batch 3/3 finished in" in caplog.text
+
+
+AUTH_ERROR = "AuthRequired: run `pigeon accounts auth home` first"
+
+
+def work_only_fetch() -> FetchResult:
+    """Build a fetch result with the work mails and a failed home account.
+
+    Returns:
+        The fetch result.
+    """
+    return FetchResult(
+        mails=[mail for mail in load_mails() if mail.account_id == "work"],
+        synced={"work": NOW},
+        errors={"home": AUTH_ERROR},
+    )
+
+
+def test_run_with_account_error_is_partial(store: Store) -> None:
+    """A failed account makes the run partial and is named in the summary and the digest.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    summary: RunSummary = run_pipeline(
+        settings=Settings(),
+        fetch=work_only_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=Fleet(store),
+        dry_run=False,
+    )
+    assert summary.accounts == {"work": "ok", "home": AUTH_ERROR}
+    assert summary.status == "partial"
+    assert store.latest_run().status == "partial"
+    assert summary.digest.endswith(f"Accounts with problems: home ({AUTH_ERROR})")
+
+
+def test_live_run_sets_watermark_only_for_fetched_accounts(store: Store) -> None:
+    """Only the accounts fetched successfully get a new watermark.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    run_pipeline(
+        settings=Settings(),
+        fetch=work_only_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=Fleet(store),
+        dry_run=False,
+    )
+    assert store.get_account_synced_at("work") == NOW
+    assert store.get_account_synced_at("home") is None
+
+
+def test_dry_run_never_sets_watermark(store: Store, tmp_path: Path) -> None:
+    """A dry run leaves the watermarks of the real store alone.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory holding the dry-run directory.
+
+    Returns:
+        None.
+    """
+    summary: RunSummary = run_pipeline(
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
+        fetch=load_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=Fleet(store),
+        dry_run=True,
+    )
+    assert store.get_account_synced_at("work") is None
+    assert Store(Path(summary.dry_run_store)).get_account_synced_at("work") is None
+
+
+def test_actions_go_to_owning_provider(store: Store) -> None:
+    """Each decision is applied through the provider of the mail's account.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    run_pipeline(
+        settings=Settings(),
+        fetch=load_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=fleet,
+        dry_run=False,
+    )
+    assert ("label", "work:m01") in fleet["work"].calls
+    assert ("label", "work:m01") not in fleet["home"].calls
+    assert ("unsub", "home:m09", False) in fleet["home"].calls
+    assert not [call for call in fleet["work"].calls if call[0] == "unsub"]
+
+
+def test_missing_provider_leaves_decision_unapplied_then_replays(store: Store) -> None:
+    """A decision whose account is unavailable stays unapplied and is applied later.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    partial_fleet: Fleet = Fleet(store)
+    del partial_fleet["home"]
+    run_pipeline(
+        settings=Settings(),
+        fetch=load_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=partial_fleet,
+        dry_run=False,
+    )
+    unapplied: set[str] = {mail.id for mail, _ in store.list_unapplied_decisions()}
+    assert unapplied == {mail.id for mail in load_mails() if mail.account_id == "home"}
+    assert any(
+        action.mail_id == "home:m09" and action.detail == "account home not available"
+        for action in store.list_actions()
+    )
+    full_fleet: Fleet = Fleet(store)
+    run_pipeline(
+        settings=Settings(),
+        fetch=empty_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=full_fleet,
+        dry_run=False,
+    )
+    assert store.list_unapplied_decisions() == []
+    assert ("unsub", "home:m09", False) in full_fleet["home"].calls
+
+
+def test_prepare_failure_skips_only_that_account(store: Store) -> None:
+    """A provider whose prepare raises is skipped while the others still apply.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["home"].prepare_error = RuntimeError("no imap")
+    summary: RunSummary = run_pipeline(
+        settings=Settings(),
+        fetch=load_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=fleet,
+        dry_run=False,
+    )
+    assert summary.accounts == {"work": "ok", "home": "prepare failed: RuntimeError: no imap"}
+    assert summary.status == "partial"
+    assert fleet["home"].calls == []
+    assert ("label", "work:m01") in fleet["work"].calls
+    assert all(mail.account_id == "home" for mail, _ in store.list_unapplied_decisions())
+
+
+def test_resolve_approval_routes_to_owner(store: Store) -> None:
+    """An approval is executed by the provider of its mail's account.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    for mail in load_mails():
+        store.upsert_mail(mail)
+    fleet: Fleet = Fleet(store)
+    resolve_approval(store, fleet.lookup, _pending(store, "work:m06", "delete"), True)
+    resolve_approval(store, fleet.lookup, _pending(store, "home:m11", "unsubscribe"), True)
+    assert fleet["work"].calls == [("trash", "work:m06")]
+    assert fleet["home"].calls == [("unsub", "home:m11", True)]
+
+
+def test_resolve_approval_unknown_account_stays_pending(store: Store) -> None:
+    """A provider lookup error propagates and leaves the approval pending.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    for mail in load_mails():
+        store.upsert_mail(mail)
+    approval_id: int = _pending(store, "work:m06", "delete")
+
+    def unknown_account(account_id: str) -> MailProvider:
+        """Fail like a lookup of a removed account.
+
+        Args:
+            account_id: Account identifier.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            LookupError: Always.
+        """
+        raise LookupError(f"account {account_id} not found")
+
+    with pytest.raises(LookupError):
+        resolve_approval(store, unknown_account, approval_id, True)
+    assert store.get_approval(approval_id).status == "pending"
+
+
+def test_reject_never_looks_up_provider(store: Store) -> None:
+    """A rejection works without any provider lookup.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    for mail in load_mails():
+        store.upsert_mail(mail)
+    approval_id: int = _pending(store, "work:m06", "delete")
+
+    def forbidden(account_id: str) -> MailProvider:
+        """Fail the test when called.
+
+        Args:
+            account_id: Account identifier.
+
+        Returns:
+            Never returns.
+        """
+        pytest.fail("provider lookup on rejection")
+
+    assert resolve_approval(store, forbidden, approval_id, False).status == "rejected"
