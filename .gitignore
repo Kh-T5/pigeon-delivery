@@ -24,3 +24,8 @@ dry_runs/
 app/Pigeon.xcodeproj/
 .build/
 DerivedData/
+
+# Multi-account state (never commit)
+accounts.json
+tokens/
+pigeon.db.v1-*.bak

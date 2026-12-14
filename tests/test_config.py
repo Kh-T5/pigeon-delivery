@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from pigeon.config import Settings
 
 
@@ -16,3 +18,14 @@ def test_defaults():
 def test_from_env_overrides(monkeypatch):
     monkeypatch.setenv("PIGEON_AD_THRESHOLD", "0.95")
     assert Settings.from_env().ad_threshold == 0.95
+
+
+def test_settings_reads_accounts_path_and_tokens_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The accounts registry path and tokens directory come from the environment."""
+    assert Settings().accounts_path == Path("accounts.json")
+    assert Settings().tokens_dir == Path("tokens")
+    monkeypatch.setenv("PIGEON_ACCOUNTS_PATH", "/tmp/x/accounts.json")
+    monkeypatch.setenv("PIGEON_TOKENS_DIR", "/tmp/x/tokens")
+    settings = Settings.from_env()
+    assert settings.accounts_path == Path("/tmp/x/accounts.json")
+    assert settings.tokens_dir == Path("/tmp/x/tokens")

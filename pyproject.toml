@@ -17,6 +17,7 @@ dependencies = [
     "pydantic>=2",
     "httpx",
     "python-dotenv",
+    "keyring>=25.7.0",
 ]
 
 [project.scripts]

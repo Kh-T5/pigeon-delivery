@@ -36,6 +36,8 @@ class Settings:
         body_limit: Maximum characters of a mail body kept for the agents.
         ad_threshold: Triage and verifier ad confidence required by the unsubscribe gate.
         session_budget_cents: Cost cap for one Managed Agents session, in cents.
+        accounts_path: Account registry JSON file (no secrets).
+        tokens_dir: Directory of per-account Gmail OAuth token files.
         user_email: Mailbox address; resolved from Gmail when empty.
         dry_run_dir: Directory holding one SQLite snapshot per dry run.
         dry_run_keep: Number of newest dry-run snapshots kept; older ones are deleted.
@@ -51,6 +53,8 @@ class Settings:
     body_limit: int = 2000
     ad_threshold: float = 0.9
     session_budget_cents: int = 300
+    accounts_path: Path = Path("accounts.json")
+    tokens_dir: Path = Path("tokens")
     user_email: str = ""
     dry_run_dir: Path = Path("dry_runs")
     dry_run_keep: int = 20
