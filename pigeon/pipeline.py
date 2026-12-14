@@ -1,4 +1,4 @@
-"""One daily run: fetch -> swarm -> policy gate -> Gmail actions / approvals -> store."""
+"""One daily run: fetch, swarm, policy gate, provider actions on all accounts, approvals, store."""
 
 from __future__ import annotations
 
@@ -368,12 +368,17 @@ def prune_dry_runs(settings: Settings) -> list[Path]:
 
     Returns:
         The paths that were deleted, oldest first. Empty when nothing was deleted.
+
+    Raises:
+        OSError: If a stale store cannot be deleted.
     """
     if not settings.dry_run_dir.is_dir():
         return []
-    files = sorted(settings.dry_run_dir.glob("*.db"), key=lambda found: found.name)
-    keep = max(settings.dry_run_keep, 1)
-    stale = files[: max(len(files) - keep, 0)]
+    dry_run_files: list[Path] = sorted(
+        settings.dry_run_dir.glob("*.db"), key=lambda found: found.name
+    )
+    keep_count: int = max(settings.dry_run_keep, 1)
+    stale: list[Path] = dry_run_files[: max(len(dry_run_files) - keep_count, 0)]
     for path in stale:
         path.unlink()
     return stale

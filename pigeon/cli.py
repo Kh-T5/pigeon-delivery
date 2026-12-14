@@ -328,7 +328,7 @@ def _accounts_remove(arguments: argparse.Namespace, settings: Settings) -> None:
     print(f"Removed account {account.id}; its stored mails are kept")
 
 
-def _cmd_accounts(arguments: argparse.Namespace, settings: Settings) -> None:
+def _command_accounts(arguments: argparse.Namespace, settings: Settings) -> None:
     """Run one of the `accounts` subcommands.
 
     Args:
@@ -423,7 +423,7 @@ def _configure_progress_logging() -> None:
     logger.addHandler(handler)
 
 
-def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
+def _command_run(arguments: argparse.Namespace, settings: Settings) -> None:
     """Run the pipeline once, then print the summary and exit with `run_exit_code`.
 
     With `--fixture` the mails come from a JSON file, nothing touches a mailbox and the run
@@ -486,7 +486,7 @@ def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
     sys.exit(run_exit_code(summary))
 
 
-def _cmd_approve(
+def _command_approve(
     arguments: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
 ) -> None:
     """List the pending approvals, or approve or reject one.
@@ -552,7 +552,7 @@ def _cmd_approve(
     print(f"approval {result.id}: {result.status}")
 
 
-def _cmd_serve(arguments: argparse.Namespace, settings: Settings) -> None:
+def _command_serve(arguments: argparse.Namespace, settings: Settings) -> None:
     """Start the API server on localhost.
 
     Args:
@@ -607,7 +607,7 @@ def _dispatch(
     """
     match arguments.command:
         case "accounts":
-            _cmd_accounts(arguments, settings)
+            _command_accounts(arguments, settings)
         case "provision":
             import anthropic
 
@@ -619,11 +619,11 @@ def _dispatch(
                 f"(coordinator {agent_ids.coordinator_id})"
             )
         case "run":
-            _cmd_run(arguments, settings)
+            _command_run(arguments, settings)
         case "approve":
-            _cmd_approve(arguments, settings, parser)
+            _command_approve(arguments, settings, parser)
         case "serve":
-            _cmd_serve(arguments, settings)
+            _command_serve(arguments, settings)
 
 
 if __name__ == "__main__":

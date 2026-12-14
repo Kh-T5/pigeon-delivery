@@ -124,9 +124,6 @@ def test_parse_decisions_garbage_raises() -> None:
         parse_decisions('{"digest": "x"}', {"work:a"})
 
 
-# ---- fake client ----
-
-
 class FakeClient:
     def __init__(self, turns, files_by_call):
         self.turns = list(turns)  # list of event lists, one per stream() call
