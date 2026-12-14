@@ -3,6 +3,7 @@
 import base64
 import logging
 import threading
+from contextlib import AbstractContextManager
 from email.errors import HeaderParseError
 from email.message import EmailMessage
 from typing import Any
@@ -24,32 +25,70 @@ LABEL_UNSUBSCRIBED = "Pigeon/Unsubscribed"
 
 
 def category_label(category: Category) -> str:
+    """Name the Gmail label that marks a category.
+
+    Args:
+        category: Category to name.
+
+    Returns:
+        The label name, for example ``Pigeon/Newsletter``.
+    """
     return f"Pigeon/{category.title()}"
 
 
-def _raw(msg: EmailMessage) -> str:
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode()
+def _raw(message: EmailMessage) -> str:
+    """Encode a message the way the Gmail API expects it.
+
+    Args:
+        message: Message to encode.
+
+    Returns:
+        The URL-safe base64 text of the message bytes.
+    """
+    return base64.urlsafe_b64encode(message.as_bytes()).decode()
 
 
-def _describe(e: Exception) -> str:
-    if isinstance(e, HttpError):
-        return f"HTTP {e.status_code}: {e}"
-    return f"{type(e).__name__}: {e}"
+def _describe(error: Exception) -> str:
+    """Summarize an exception as a short log detail.
+
+    Args:
+        error: Exception to describe.
+
+    Returns:
+        The HTTP status and text for an HttpError, else the type name and text.
+    """
+    if isinstance(error, HttpError):
+        return f"HTTP {error.status_code}: {error}"
+    return f"{type(error).__name__}: {error}"
 
 
 class GmailActions:
     """Gmail side effects: labels, stars, trash, unsubscribe and drafts, all logged in the store."""
 
-    def __init__(self, service, store: Store, http: httpx.Client, lock=None):
+    def __init__(
+        self,
+        service: Any,
+        store: Store,
+        http: httpx.Client,
+        lock: AbstractContextManager[Any] | None = None,
+    ) -> None:
+        """Build the actions around one Gmail service.
+
+        googleapiclient and httplib2 are not thread-safe, so every execute() runs
+        under a lock, shared with any GmailFetcher that uses the same service.
+
+        Args:
+            service: Authorized Gmail API service resource.
+            store: Store that records every action.
+            http: HTTP client used for unsubscribe requests.
+            lock: Lock shared with the fetcher, or None to create a private one.
+        """
         self.service = service
         self.store = store
         self.http = http
-        # googleapiclient/httplib2 is not thread-safe: every execute() runs under this lock,
-        # shared with any GmailFetcher that uses the same service.
         self._lock = lock if lock is not None else threading.RLock()
         self._labels: dict[str, str] | None = None
 
-    # -- helpers
     def _execute(self, request: HttpRequest) -> dict[str, Any]:
         """Run one Gmail request while holding the shared lock.
 
@@ -65,28 +104,56 @@ class GmailActions:
         with self._lock:
             return request.execute(num_retries=GMAIL_REQUEST_RETRIES)
 
-    def _fail(self, mail_id: str, action: str, e: Exception) -> None:
-        detail = _describe(e)
+    def _fail(self, mail_id: str, action: str, error: Exception) -> None:
+        """Log a failed action in the log and in the store.
+
+        Args:
+            mail_id: Pigeon id of the mail the action targeted.
+            action: Name of the action that failed.
+            error: Exception that made it fail.
+        """
+        detail = _describe(error)
         log.error("%s failed for %s: %s", action, mail_id, detail)
         self.store.log_action(mail_id, action, "failed", detail)
 
-    def _modify(self, mail_id: str, add: list[str], remove: list[str] | None = None) -> None:
-        body: dict = {"addLabelIds": add}
+    def _modify(self, native_id: str, add: list[str], remove: list[str] | None = None) -> None:
+        """Add and remove labels on one Gmail message.
+
+        Args:
+            native_id: Gmail message id.
+            add: Label ids to add.
+            remove: Label ids to remove, or None to remove none.
+        """
+        body: dict[str, list[str]] = {"addLabelIds": add}
         if remove:
             body["removeLabelIds"] = remove
-        self._execute(self.service.users().messages().modify(userId="me", id=mail_id, body=body))
+        self._execute(self.service.users().messages().modify(userId="me", id=native_id, body=body))
 
-    # -- labels
     def ensure_labels(self) -> dict[str, str]:
+        """Return the Pigeon label ids, creating the missing labels once.
+
+        The result is cached for the life of this object.
+
+        Returns:
+            A mapping from label name to Gmail label id.
+        """
         if self._labels is not None:
             return self._labels
-        users = self.service.users()
-        existing = self._execute(users.labels().list(userId="me")).get("labels", [])
-        labels = {lb["name"]: lb["id"] for lb in existing}
-        wanted = [LABEL_IMPORTANT, LABEL_UNSUBSCRIBED, *(category_label(c) for c in Category)]
+        users: Any = self.service.users()
+        existing: list[dict[str, str]] = self._execute(users.labels().list(userId="me")).get(
+            "labels", []
+        )
+        labels: dict[str, str] = {label["name"]: label["id"] for label in existing}
+        wanted: list[str] = [
+            LABEL_IMPORTANT,
+            LABEL_UNSUBSCRIBED,
+            *(category_label(category) for category in Category),
+        ]
         for name in wanted:
             if name not in labels:
-                created = self._execute(users.labels().create(userId="me", body={"name": name}))
+                created: dict[str, Any] = self._execute(
+                    users.labels().create(userId="me", body={"name": name})
+                )
                 labels[name] = created["id"]
         self._labels = labels
         return labels
@@ -182,7 +249,6 @@ class GmailActions:
             self.service.users().messages().send(userId="me", body={"raw": _raw(message)})
         )
 
-    # -- trash / drafts
     def trash(self, mail: MailItem) -> bool:
         """Move a mail to the Gmail trash.
 
