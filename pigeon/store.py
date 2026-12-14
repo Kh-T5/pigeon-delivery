@@ -4,10 +4,11 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -61,20 +62,43 @@ CREATE TABLE IF NOT EXISTS chat_sessions (mail_id TEXT PRIMARY KEY, session_id T
 
 
 def _now() -> datetime:
+    """Return the current time in UTC.
+
+    Returns:
+        The current timezone-aware UTC datetime.
+    """
     return datetime.now(UTC)
 
 
-def _ts(dt: datetime) -> str:
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC).isoformat()
+def _timestamp(moment: datetime) -> str:
+    """Serialize a datetime as a UTC ISO string, treating naive values as UTC.
+
+    Args:
+        moment: The datetime to serialize.
+
+    Returns:
+        The ISO 8601 string in UTC.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).isoformat()
 
 
-def _dt(s: str | None) -> datetime | None:
-    return datetime.fromisoformat(s) if s else None
+def _parse_timestamp(text: str | None) -> datetime | None:
+    """Parse an ISO string back into a datetime.
+
+    Args:
+        text: The ISO string, or None or empty for no value.
+
+    Returns:
+        The parsed datetime, or None when `text` is empty.
+    """
+    return datetime.fromisoformat(text) if text else None
 
 
 class RunRecord(BaseModel):
+    """A stored pipeline run."""
+
     id: str
     started_at: datetime
     finished_at: datetime | None
@@ -84,6 +108,8 @@ class RunRecord(BaseModel):
 
 
 class Approval(BaseModel):
+    """A stored approval request for a destructive action."""
+
     id: int
     mail_id: str
     kind: Literal["delete", "unsubscribe"]
@@ -94,6 +120,8 @@ class Approval(BaseModel):
 
 
 class ActionRecord(BaseModel):
+    """A stored entry of the action log."""
+
     id: int
     mail_id: str
     action: str
@@ -102,25 +130,49 @@ class ActionRecord(BaseModel):
     at: datetime
 
 
-def _locked(fn):
-    """Serialize DB access: one sqlite connection is shared across threads."""
+def _locked(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize DB access: one sqlite connection is shared across threads.
 
-    @wraps(fn)
-    def wrapper(self, *args, **kwargs):
+    Args:
+        method: The `Store` method to wrap.
+
+    Returns:
+        The wrapped method that holds the store lock while it runs.
+    """
+
+    @wraps(method)
+    def wrapper(self: "Store", *args: Any, **kwargs: Any) -> Any:
+        """Run the wrapped method under the store lock.
+
+        Args:
+            self: The store instance.
+            *args: Positional arguments of the wrapped method.
+            **kwargs: Keyword arguments of the wrapped method.
+
+        Returns:
+            Whatever the wrapped method returns.
+        """
         with self._lock:
-            return fn(self, *args, **kwargs)
+            return method(self, *args, **kwargs)
 
     return wrapper
 
 
 class Store:
-    def __init__(self, path: Path):
+    """SQLite-backed state shared by the pipeline, the API and the CLI."""
+
+    def __init__(self, path: Path) -> None:
+        """Open the database at `path` and create or migrate its tables.
+
+        Args:
+            path: Location of the SQLite file.
+        """
         self._lock = threading.RLock()
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(decisions)")}
-        if "applied" not in cols:
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(decisions)")}
+        if "applied" not in columns:
             self.db.execute("ALTER TABLE decisions ADD COLUMN applied INTEGER NOT NULL DEFAULT 0")
         self.db.commit()
 
@@ -160,65 +212,124 @@ class Store:
         with self._lock:
             self.db.close()
 
-    # mails
     @_locked
-    def upsert_mail(self, m: MailItem) -> None:
+    def upsert_mail(self, mail: MailItem) -> None:
+        """Insert a mail or update it when its id already exists.
+
+        Args:
+            mail: The mail to store.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "INSERT INTO mails (id, date, data) VALUES (?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET date=excluded.date, data=excluded.data",
-            (m.id, _ts(m.date), m.model_dump_json()),
+            (mail.id, _timestamp(mail.date), mail.model_dump_json()),
         )
         self.db.commit()
 
     @_locked
-    def get_mail(self, id: str) -> MailItem | None:
-        row = self.db.execute("SELECT data FROM mails WHERE id=?", (id,)).fetchone()
+    def get_mail(self, mail_id: str) -> MailItem | None:
+        """Fetch one stored mail.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            The mail, or None when it is unknown.
+        """
+        row = self.db.execute("SELECT data FROM mails WHERE id=?", (mail_id,)).fetchone()
         return MailItem.model_validate_json(row["data"]) if row else None
 
     @_locked
     def has_any_mail(self) -> bool:
+        """Tell whether at least one mail is stored.
+
+        Returns:
+            True when the mails table is not empty.
+        """
         return self.db.execute("SELECT 1 FROM mails LIMIT 1").fetchone() is not None
 
     @_locked
     def list_undecided_mails(self, limit: int) -> list[MailItem]:
-        """Stored mails without a decision, newest first (oldest last)."""
+        """Stored mails without a decision, newest first (oldest last).
+
+        Args:
+            limit: Maximum number of mails to return.
+
+        Returns:
+            The undecided mails, newest first.
+        """
         rows = self.db.execute(
             "SELECT m.data FROM mails m LEFT JOIN decisions d ON d.mail_id = m.id "
             "WHERE d.mail_id IS NULL ORDER BY m.date DESC LIMIT ?",
             (limit,),
         )
-        return [MailItem.model_validate_json(r["data"]) for r in rows]
+        return [MailItem.model_validate_json(row["data"]) for row in rows]
 
     @_locked
     def is_decided(self, mail_id: str) -> bool:
+        """Tell whether a mail already has a decision.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            True when a decision is stored for the mail.
+        """
         return (
             self.db.execute("SELECT 1 FROM decisions WHERE mail_id=?", (mail_id,)).fetchone()
             is not None
         )
 
-    # runs
     @_locked
     def start_run(self, dry_run: bool) -> str:
+        """Record the start of a run.
+
+        Args:
+            dry_run: Whether the run applies no side effects.
+
+        Returns:
+            The new run id.
+        """
         run_id = uuid.uuid4().hex
         self.db.execute(
             "INSERT INTO runs (id, started_at, dry_run, status) VALUES (?, ?, ?, 'running')",
-            (run_id, _ts(_now()), int(dry_run)),
+            (run_id, _timestamp(_now()), int(dry_run)),
         )
         self.db.commit()
         return run_id
 
     @_locked
     def finish_run(self, run_id: str, status: str, digest: str) -> None:
+        """Record the end of a run.
+
+        Args:
+            run_id: The run id.
+            status: The final status.
+            digest: The digest text of the run.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "UPDATE runs SET finished_at=?, status=?, digest=? WHERE id=?",
-            (_ts(_now()), status, digest, run_id),
+            (_timestamp(_now()), status, digest, run_id),
         )
         self.db.commit()
 
     @_locked
     def has_running_run(self, max_age_hours: int = 2) -> bool:
-        """A run still 'running' that started within max_age_hours (older ones are stale)."""
-        cutoff = _ts(_now() - timedelta(hours=max_age_hours))
+        """Tell whether a run is still 'running' and recent (older ones are stale).
+
+        Args:
+            max_age_hours: Age in hours after which a running run counts as stale.
+
+        Returns:
+            True when a running run started within `max_age_hours`.
+        """
+        cutoff = _timestamp(_now() - timedelta(hours=max_age_hours))
         return (
             self.db.execute(
                 "SELECT 1 FROM runs WHERE status='running' AND started_at >= ? LIMIT 1", (cutoff,)
@@ -228,27 +339,44 @@ class Store:
 
     @_locked
     def last_ok_live_run_started_at(self) -> datetime | None:
-        r = self.db.execute(
+        """Return when the last successful live run started.
+
+        Returns:
+            The start time, or None when there is no such run.
+        """
+        row = self.db.execute(
             "SELECT started_at FROM runs WHERE dry_run=0 AND status='ok' ORDER BY seq DESC LIMIT 1"
         ).fetchone()
-        return _dt(r["started_at"]) if r else None
+        return _parse_timestamp(row["started_at"]) if row else None
 
     @_locked
     def has_live_run(self) -> bool:
+        """Tell whether a successful live run exists.
+
+        Returns:
+            True when at least one live run finished with status 'ok'.
+        """
         return (
-            self.db.execute(
-                "SELECT 1 FROM runs WHERE dry_run=0 AND status='ok' LIMIT 1"
-            ).fetchone()
+            self.db.execute("SELECT 1 FROM runs WHERE dry_run=0 AND status='ok' LIMIT 1").fetchone()
             is not None
         )
 
     @_locked
     def latest_run(self) -> RunRecord | None:
+        """Return the newest run, whatever its status.
+
+        Returns:
+            The newest run, or None when there is none.
+        """
         return self._run(self.db.execute("SELECT * FROM runs ORDER BY seq DESC LIMIT 1").fetchone())
 
     @_locked
     def latest_finished_run(self) -> RunRecord | None:
-        """The newest run that is no longer running."""
+        """The newest run that is no longer running.
+
+        Returns:
+            The newest finished run, or None when there is none.
+        """
         return self._run(
             self.db.execute(
                 "SELECT * FROM runs WHERE status != 'running' ORDER BY seq DESC LIMIT 1"
@@ -256,60 +384,109 @@ class Store:
         )
 
     @staticmethod
-    def _run(r: sqlite3.Row | None) -> RunRecord | None:
-        if not r:
+    def _run(row: sqlite3.Row | None) -> RunRecord | None:
+        """Convert a runs row into a record.
+
+        Args:
+            row: The database row, or None.
+
+        Returns:
+            The record, or None when `row` is None.
+        """
+        if not row:
             return None
         return RunRecord(
-            id=r["id"],
-            started_at=_dt(r["started_at"]),
-            finished_at=_dt(r["finished_at"]),
-            dry_run=bool(r["dry_run"]),
-            status=r["status"],
-            digest=r["digest"],
+            id=row["id"],
+            started_at=_parse_timestamp(row["started_at"]),
+            finished_at=_parse_timestamp(row["finished_at"]),
+            dry_run=bool(row["dry_run"]),
+            status=row["status"],
+            digest=row["digest"],
         )
 
-    # decisions
     @_locked
-    def save_decision(self, run_id: str, d: Decision) -> None:
+    def save_decision(self, run_id: str, decision: Decision) -> None:
+        """Insert or update the decision of a mail.
+
+        Args:
+            run_id: The run that produced the decision.
+            decision: The decision to store.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "INSERT INTO decisions (mail_id, run_id, category, priority, flag_today, data) "
             "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mail_id) DO UPDATE SET "
             "run_id=excluded.run_id, category=excluded.category, priority=excluded.priority, "
             "flag_today=excluded.flag_today, data=excluded.data",
             (
-                d.mail_id,
+                decision.mail_id,
                 run_id,
-                str(d.category),
-                d.priority,
-                int(d.flag_today),
-                d.model_dump_json(),
+                str(decision.category),
+                decision.priority,
+                int(decision.flag_today),
+                decision.model_dump_json(),
             ),
         )
         self.db.commit()
 
     @_locked
     def mark_undecided(self, run_id: str, mail_id: str) -> None:
+        """Drop the decision of a mail so it is decided again.
+
+        Args:
+            run_id: The current run id (unused, kept for the call signature).
+            mail_id: The mail id.
+
+        Returns:
+            None.
+        """
         self.db.execute("DELETE FROM decisions WHERE mail_id=?", (mail_id,))
         self.db.commit()
 
     @_locked
     def mark_applied(self, mail_id: str) -> None:
+        """Mark the decision of a mail as applied to Gmail.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            None.
+        """
         self.db.execute("UPDATE decisions SET applied=1 WHERE mail_id=?", (mail_id,))
         self.db.commit()
 
     @_locked
     def list_unapplied_decisions(self) -> list[tuple[MailItem, Decision]]:
+        """List decisions not yet applied, oldest mail first.
+
+        Returns:
+            Pairs of mail and decision.
+        """
         rows = self.db.execute(
             "SELECT m.data AS mail, d.data AS decision FROM decisions d "
             "JOIN mails m ON m.id = d.mail_id WHERE d.applied = 0 ORDER BY m.date"
         )
         return [
-            (MailItem.model_validate_json(r["mail"]), Decision.model_validate_json(r["decision"]))
-            for r in rows
+            (
+                MailItem.model_validate_json(row["mail"]),
+                Decision.model_validate_json(row["decision"]),
+            )
+            for row in rows
         ]
 
     @_locked
     def get_decision(self, mail_id: str) -> Decision | None:
+        """Fetch the decision of a mail.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            The decision, or None when there is none.
+        """
         row = self.db.execute("SELECT data FROM decisions WHERE mail_id=?", (mail_id,)).fetchone()
         return Decision.model_validate_json(row["data"]) if row else None
 
@@ -320,97 +497,167 @@ class Store:
         category: Category | None = None,
         since: datetime | None = None,
     ) -> list[tuple[MailItem, Decision | None]]:
+        """List mails with their decision, best priority first.
+
+        Args:
+            flagged: When set, keep only mails whose today flag equals it.
+            category: When set, keep only mails of this category.
+            since: When set, keep only mails dated at or after it.
+
+        Returns:
+            Pairs of mail and decision (None when undecided).
+        """
         sql = (
             "SELECT m.data AS mail, d.data AS decision FROM mails m "
             "LEFT JOIN decisions d ON d.mail_id = m.id WHERE 1=1"
         )
-        args: list = []
+        parameters: list[Any] = []
         if flagged is not None:
             sql += " AND d.flag_today = ?"
-            args.append(int(flagged))
+            parameters.append(int(flagged))
         if category is not None:
             sql += " AND d.category = ?"
-            args.append(str(category))
+            parameters.append(str(category))
         if since is not None:
             sql += " AND m.date >= ?"
-            args.append(_ts(since))
+            parameters.append(_timestamp(since))
         sql += " ORDER BY d.priority IS NULL, d.priority DESC, m.date DESC"
         return [
             (
-                MailItem.model_validate_json(r["mail"]),
-                Decision.model_validate_json(r["decision"]) if r["decision"] else None,
+                MailItem.model_validate_json(row["mail"]),
+                Decision.model_validate_json(row["decision"]) if row["decision"] else None,
             )
-            for r in self.db.execute(sql, args)
+            for row in self.db.execute(sql, parameters)
         ]
 
-    # approvals
     def add_approval(
         self, mail_id: str, kind: Literal["delete", "unsubscribe"], reasons: list[str]
     ) -> int:
+        """Create an approval (see `ensure_approval`) and return its id.
+
+        Args:
+            mail_id: The mail the approval is about.
+            kind: The action to approve.
+            reasons: Why the action is proposed.
+
+        Returns:
+            The approval id.
+        """
         return self.ensure_approval(mail_id, kind, reasons)[0]
 
     @_locked
     def ensure_approval(
         self, mail_id: str, kind: Literal["delete", "unsubscribe"], reasons: list[str]
     ) -> tuple[int, bool]:
-        """Return (id, created). One approval per (mail, kind), whatever its status:
-        a resolved approval is never recreated."""
+        """Create the approval for (mail, kind) unless one exists, whatever its status.
+
+        A resolved approval is never recreated.
+
+        Args:
+            mail_id: The mail the approval is about.
+            kind: The action to approve.
+            reasons: Why the action is proposed.
+
+        Returns:
+            The approval id and whether it was just created.
+        """
         row = self.db.execute(
             "SELECT id FROM approvals WHERE mail_id=? AND kind=? ORDER BY id LIMIT 1",
             (mail_id, kind),
         ).fetchone()
         if row:
             return row["id"], False
-        cur = self.db.execute(
+        cursor = self.db.execute(
             "INSERT INTO approvals (mail_id, kind, reasons, status, created_at) "
             "VALUES (?, ?, ?, 'pending', ?)",
-            (mail_id, kind, json.dumps(reasons), _ts(_now())),
+            (mail_id, kind, json.dumps(reasons), _timestamp(_now())),
         )
         self.db.commit()
-        return cur.lastrowid, True
+        return cursor.lastrowid, True
 
     @staticmethod
-    def _approval(r: sqlite3.Row) -> Approval:
+    def _approval(row: sqlite3.Row) -> Approval:
+        """Convert an approvals row into a record.
+
+        Args:
+            row: The database row.
+
+        Returns:
+            The approval record.
+        """
         return Approval(
-            id=r["id"],
-            mail_id=r["mail_id"],
-            kind=r["kind"],
-            reasons=json.loads(r["reasons"]),
-            status=r["status"],
-            created_at=_dt(r["created_at"]),
-            resolved_at=_dt(r["resolved_at"]),
+            id=row["id"],
+            mail_id=row["mail_id"],
+            kind=row["kind"],
+            reasons=json.loads(row["reasons"]),
+            status=row["status"],
+            created_at=_parse_timestamp(row["created_at"]),
+            resolved_at=_parse_timestamp(row["resolved_at"]),
         )
 
     @_locked
     def list_approvals(self, status: str = "pending") -> list[Approval]:
+        """List approvals with a given status, oldest first.
+
+        Args:
+            status: The status to filter on.
+
+        Returns:
+            The matching approvals.
+        """
         rows = self.db.execute("SELECT * FROM approvals WHERE status=? ORDER BY id", (status,))
-        return [self._approval(r) for r in rows]
+        return [self._approval(row) for row in rows]
 
     @_locked
-    def get_approval(self, id: int) -> Approval | None:
-        r = self.db.execute("SELECT * FROM approvals WHERE id=?", (id,)).fetchone()
-        return self._approval(r) if r else None
+    def get_approval(self, approval_id: int) -> Approval | None:
+        """Fetch one approval.
+
+        Args:
+            approval_id: The approval id.
+
+        Returns:
+            The approval, or None when it is unknown.
+        """
+        row = self.db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        return self._approval(row) if row else None
 
     @_locked
-    def claim_approval(self, id: int, status: Literal["approved", "rejected"]) -> bool:
-        """Atomically move a pending approval to `status`; False if it was not pending."""
-        cur = self.db.execute(
+    def claim_approval(self, approval_id: int, status: Literal["approved", "rejected"]) -> bool:
+        """Atomically move a pending approval to `status`.
+
+        Args:
+            approval_id: The approval id.
+            status: The new status.
+
+        Returns:
+            True when the approval was pending and is now claimed, False otherwise.
+        """
+        cursor = self.db.execute(
             "UPDATE approvals SET status=?, resolved_at=? WHERE id=? AND status='pending'",
-            (status, _ts(_now()), id),
+            (status, _timestamp(_now()), approval_id),
         )
         self.db.commit()
-        return cur.rowcount == 1
+        return cursor.rowcount == 1
 
     @_locked
     def resolve_approval(
-        self, id: int, status: Literal["approved", "rejected", "done", "failed"]
+        self, approval_id: int, status: Literal["approved", "rejected", "done", "failed"]
     ) -> None:
+        """Set the final status of an approval.
+
+        Args:
+            approval_id: The approval id.
+            status: The new status.
+
+        Returns:
+            None.
+        """
         self.db.execute(
-            "UPDATE approvals SET status=?, resolved_at=? WHERE id=?", (status, _ts(_now()), id)
+            "UPDATE approvals SET status=?, resolved_at=? WHERE id=?",
+            (status, _timestamp(_now()), approval_id),
         )
         self.db.commit()
 
-    # action log
     @_locked
     def log_action(
         self,
@@ -419,67 +666,136 @@ class Store:
         status: Literal["ok", "failed", "skipped"],
         detail: str = "",
     ) -> None:
+        """Append an entry to the action log.
+
+        Args:
+            mail_id: The mail the action was about.
+            action: The action name.
+            status: The outcome.
+            detail: Free-form detail text.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "INSERT INTO action_log (mail_id, action, status, detail, at) VALUES (?, ?, ?, ?, ?)",
-            (mail_id, action, status, detail, _ts(_now())),
+            (mail_id, action, status, detail, _timestamp(_now())),
         )
         self.db.commit()
 
     @_locked
     def list_actions(self, limit: int = 100) -> list[ActionRecord]:
+        """List the newest action log entries.
+
+        Args:
+            limit: Maximum number of entries.
+
+        Returns:
+            The entries, newest first.
+        """
         rows = self.db.execute("SELECT * FROM action_log ORDER BY id DESC LIMIT ?", (limit,))
         return [
             ActionRecord(
-                id=r["id"],
-                mail_id=r["mail_id"],
-                action=r["action"],
-                status=r["status"],
-                detail=r["detail"],
-                at=_dt(r["at"]),
+                id=row["id"],
+                mail_id=row["mail_id"],
+                action=row["action"],
+                status=row["status"],
+                detail=row["detail"],
+                at=_parse_timestamp(row["at"]),
             )
-            for r in rows
+            for row in rows
         ]
 
-    # caches
     @_locked
-    def get_sent_cache(self, addr: str) -> bool | None:
-        r = self.db.execute("SELECT has_sent FROM sent_cache WHERE addr=?", (addr,)).fetchone()
-        return None if r is None else bool(r["has_sent"])
+    def get_sent_cache(self, address: str) -> bool | None:
+        """Look up whether the user ever wrote to an address.
+
+        Args:
+            address: The email address.
+
+        Returns:
+            The cached answer, or None when not cached.
+        """
+        row = self.db.execute("SELECT has_sent FROM sent_cache WHERE addr=?", (address,)).fetchone()
+        return None if row is None else bool(row["has_sent"])
 
     @_locked
-    def set_sent_cache(self, addr: str, has_sent: bool) -> None:
+    def set_sent_cache(self, address: str, has_sent: bool) -> None:
+        """Cache whether the user ever wrote to an address.
+
+        Args:
+            address: The email address.
+            has_sent: The answer to cache.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "INSERT INTO sent_cache (addr, has_sent) VALUES (?, ?) "
             "ON CONFLICT(addr) DO UPDATE SET has_sent=excluded.has_sent",
-            (addr, int(has_sent)),
+            (address, int(has_sent)),
         )
         self.db.commit()
 
     @_locked
-    def was_unsubscribed(self, addr: str) -> bool:
+    def was_unsubscribed(self, address: str) -> bool:
+        """Tell whether the user already unsubscribed from a sender.
+
+        Args:
+            address: The sender address.
+
+        Returns:
+            True when the sender is recorded as unsubscribed.
+        """
         return (
-            self.db.execute("SELECT 1 FROM unsubscribed_senders WHERE addr=?", (addr,)).fetchone()
+            self.db.execute(
+                "SELECT 1 FROM unsubscribed_senders WHERE addr=?", (address,)
+            ).fetchone()
             is not None
         )
 
     @_locked
-    def mark_unsubscribed(self, addr: str) -> None:
+    def mark_unsubscribed(self, address: str) -> None:
+        """Record that the user unsubscribed from a sender.
+
+        Args:
+            address: The sender address.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "INSERT OR IGNORE INTO unsubscribed_senders (addr, at) VALUES (?, ?)",
-            (addr, _ts(_now())),
+            (address, _timestamp(_now())),
         )
         self.db.commit()
 
-    # chat sessions
     @_locked
     def get_chat_session(self, mail_id: str) -> str | None:
-        r = self.db.execute(
+        """Fetch the assistant chat session of a mail.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            The session id, or None when there is none.
+        """
+        row = self.db.execute(
             "SELECT session_id FROM chat_sessions WHERE mail_id=?", (mail_id,)
         ).fetchone()
-        return r["session_id"] if r else None
+        return row["session_id"] if row else None
 
     @_locked
     def set_chat_session(self, mail_id: str, session_id: str) -> None:
+        """Store the assistant chat session of a mail.
+
+        Args:
+            mail_id: The mail id.
+            session_id: The session id.
+
+        Returns:
+            None.
+        """
         self.db.execute(
             "INSERT INTO chat_sessions (mail_id, session_id) VALUES (?, ?) "
             "ON CONFLICT(mail_id) DO UPDATE SET session_id=excluded.session_id",
@@ -489,5 +805,13 @@ class Store:
 
     @_locked
     def clear_chat_session(self, mail_id: str) -> None:
+        """Forget the assistant chat session of a mail.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            None.
+        """
         self.db.execute("DELETE FROM chat_sessions WHERE mail_id=?", (mail_id,))
         self.db.commit()
