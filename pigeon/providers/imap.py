@@ -60,6 +60,7 @@ _MONTH_ABBREVIATIONS: tuple[str, ...] = (
     "Dec",
 )
 _SNIPPET_LENGTH: int = 200
+CONNECT_TIMEOUT_SECONDS: float = 30.0
 
 
 def _utc_now() -> datetime:
@@ -74,6 +75,11 @@ def _utc_now() -> datetime:
 def open_imap(account: Account, password: str) -> imaplib.IMAP4:
     """Open an authenticated TLS IMAP connection for an account.
 
+    The connection uses ``CONNECT_TIMEOUT_SECONDS`` so an unreachable host
+    cannot stall a run. Many servers advertise MOVE only after authentication
+    and imaplib keeps the capabilities read at connect time, so they are
+    requested again after the login.
+
     Args:
         account: Account with IMAP settings.
         password: The account password or app-specific password.
@@ -86,13 +92,20 @@ def open_imap(account: Account, password: str) -> imaplib.IMAP4:
         imaplib.IMAP4.error: If the login is rejected.
     """
     settings: ImapSettings = _require_settings(account)
-    connection: imaplib.IMAP4_SSL = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
+    connection: imaplib.IMAP4_SSL = imaplib.IMAP4_SSL(
+        settings.imap_host, settings.imap_port, timeout=CONNECT_TIMEOUT_SECONDS
+    )
     connection.login(settings.username, password)
+    _, capability_lines = connection.capability()
+    connection.capabilities = tuple(capability_lines[-1].upper().decode().split())
     return connection
 
 
 def open_smtp(account: Account, password: str) -> smtplib.SMTP:
     """Open an authenticated STARTTLS SMTP connection for an account.
+
+    The connection uses ``CONNECT_TIMEOUT_SECONDS`` so an unreachable host
+    cannot stall a run.
 
     Args:
         account: Account with IMAP settings (they carry the SMTP host too).
@@ -106,7 +119,9 @@ def open_smtp(account: Account, password: str) -> smtplib.SMTP:
         smtplib.SMTPException: If the login is rejected.
     """
     settings: ImapSettings = _require_settings(account)
-    connection: smtplib.SMTP = smtplib.SMTP(settings.smtp_host, settings.smtp_port)
+    connection: smtplib.SMTP = smtplib.SMTP(
+        settings.smtp_host, settings.smtp_port, timeout=CONNECT_TIMEOUT_SECONDS
+    )
     connection.starttls()
     connection.login(settings.username, password)
     return connection
@@ -569,12 +584,39 @@ class ImapProvider:
                 uid: str | None = self._uid_for_write(mail, action)
                 if uid is None:
                     return False
-                status, detail = self._run(lambda connection: operation(connection, uid))
+                status, detail = self._run(
+                    lambda connection: self._guarded_operation(connection, uid, operation)
+                )
             except (imaplib.IMAP4.error, OSError) as error:
                 self.store.log_action(mail.id, action, "failed", str(error))
                 return False
             self.store.log_action(mail.id, action, status, detail)
             return status == "ok"
+
+    def _guarded_operation(
+        self,
+        connection: imaplib.IMAP4,
+        uid: str,
+        operation: Callable[[imaplib.IMAP4, str], tuple[Literal["ok", "failed", "skipped"], str]],
+    ) -> tuple[Literal["ok", "failed", "skipped"], str]:
+        """Run an operation only when the UID is still in the inbox.
+
+        Servers answer OK to commands on missing UIDs, so a mail archived or
+        moved elsewhere since it was fetched would be reported as changed.
+
+        Args:
+            connection: Live IMAP connection with the inbox selected.
+            uid: UID of the message.
+            operation: Operation to run when the message is present.
+
+        Returns:
+            The operation result, or a failed status when the UID is gone.
+        """
+        _, search_data = connection.uid("SEARCH", None, "UID", uid)
+        present_uids: list[bytes] = search_data[0].split() if search_data and search_data[0] else []
+        if uid.encode() not in present_uids:
+            return ("failed", f"UID {uid} is no longer in INBOX")
+        return operation(connection, uid)
 
     def label_category(self, mail: MailItem, category: Category) -> bool:
         """Mark a mail with a ``$Pigeon_<Category>`` keyword when the server allows it.

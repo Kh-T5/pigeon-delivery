@@ -12,7 +12,13 @@ import httpx
 import pytest
 
 from pigeon.accounts.model import Account, ImapSettings
-from pigeon.providers.imap import ImapProvider, imap_date
+from pigeon.providers.imap import (
+    CONNECT_TIMEOUT_SECONDS,
+    ImapProvider,
+    imap_date,
+    open_imap,
+    open_smtp,
+)
 from pigeon.store import ActionRecord, Store
 from pigeon.swarm.schema import Category, MailItem, UnsubscribeInfo
 
@@ -65,6 +71,9 @@ class FakeImap:
         selected: Currently selected mailbox.
         failures: Number of upcoming uid calls that raise an abort.
         capabilities: Capability names advertised by the server.
+        capabilities_after_login: Capability names advertised once logged in,
+            or None to keep the connect-time ones.
+        logged_in: Whether login was called.
         permanent_flags: Raw PERMANENTFLAGS response value.
         uidvalidity: UIDVALIDITY currently reported by the server.
         stores: Recorded STORE calls as (uid, mode, flags).
@@ -89,6 +98,8 @@ class FakeImap:
         self.selected: str = ""
         self.failures: int = 0
         self.capabilities: tuple[str, ...] = ("IMAP4REV1", "MOVE")
+        self.capabilities_after_login: tuple[str, ...] | None = None
+        self.logged_in: bool = False
         self.permanent_flags: bytes = b"(\\Seen \\Flagged \\*)"
         self.uidvalidity: bytes = b"777"
         self.stores: list[tuple[str, str, str]] = []
@@ -109,6 +120,30 @@ class FakeImap:
         self.selected = mailbox.strip('"')
         self.selects.append((self.selected, readonly))
         return ("OK", [b"1"])
+
+    def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+        """Record a login without refreshing the connect-time capabilities.
+
+        Args:
+            user: User name.
+            password: Password.
+
+        Returns:
+            The OK response.
+        """
+        self.logged_in = True
+        return ("OK", [b"logged in"])
+
+    def capability(self) -> tuple[str, list[bytes]]:
+        """Answer a CAPABILITY command with the current server capabilities.
+
+        Returns:
+            The OK response with one space-separated line.
+        """
+        names: tuple[str, ...] = self.capabilities
+        if self.logged_in and self.capabilities_after_login is not None:
+            names = self.capabilities_after_login
+        return ("OK", [" ".join(names).lower().encode()])
 
     def noop(self) -> tuple[str, list[bytes]]:
         """Answer a NOOP.
@@ -699,6 +734,135 @@ def test_trash_moves_to_trash_folder(tmp_path: Path) -> None:
     assert provider.trash(mail) is True
     assert fake.moves == [("42", "Trash")]
     assert store.list_actions()[0].status == "ok"
+
+
+def test_trash_succeeds_when_move_is_advertised_only_after_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capabilities are refreshed after login so a post-login MOVE is seen.
+
+    Args:
+        tmp_path: Temporary directory.
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    fake: FakeImap = single_mail_fake()
+    fake.capabilities = ("IMAP4REV1",)
+    fake.capabilities_after_login = ("IMAP4REV1", "MOVE")
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", lambda host, port, timeout=None: fake)
+    open_imap(make_account(), "secret")
+    assert fake.capabilities == ("IMAP4REV1", "MOVE")
+    provider, _, _ = make_provider(tmp_path, fake)
+    mail: MailItem = build_inbox_mail(provider)
+    assert provider.trash(mail) is True
+    assert fake.moves == [("42", "Trash")]
+
+
+def test_open_connections_pass_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both IMAP and SMTP connections are opened with the connect timeout.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    seen: dict[str, float | None] = {}
+    fake_imap: FakeImap = FakeImap()
+
+    def fake_imap_constructor(host: str, port: int, timeout: float | None = None) -> FakeImap:
+        """Record the IMAP timeout and return the fake.
+
+        Args:
+            host: Server host.
+            port: Server port.
+            timeout: Socket timeout in seconds.
+
+        Returns:
+            The fake IMAP connection.
+        """
+        seen["imap"] = timeout
+        return fake_imap
+
+    class RecordingSmtp:
+        """SMTP stand-in that records its timeout."""
+
+        def __init__(self, host: str, port: int, timeout: float | None = None) -> None:
+            """Record the SMTP timeout.
+
+            Args:
+                host: Server host.
+                port: Server port.
+                timeout: Socket timeout in seconds.
+
+            Returns:
+                None.
+            """
+            seen["smtp"] = timeout
+
+        def starttls(self) -> None:
+            """Accept STARTTLS.
+
+            Returns:
+                None.
+            """
+
+        def login(self, user: str, password: str) -> None:
+            """Accept the login.
+
+            Args:
+                user: User name.
+                password: Password.
+
+            Returns:
+                None.
+            """
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", fake_imap_constructor)
+    monkeypatch.setattr(smtplib, "SMTP", RecordingSmtp)
+    open_imap(make_account(), "secret")
+    open_smtp(make_account(), "secret")
+    assert seen == {"imap": CONNECT_TIMEOUT_SECONDS, "smtp": CONNECT_TIMEOUT_SECONDS}
+
+
+def test_trash_of_uid_missing_from_inbox_fails_without_moving(tmp_path: Path) -> None:
+    """A vanished UID is logged failed and never sent to MOVE.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake: FakeImap = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail: MailItem = build_inbox_mail(provider)
+    del fake.messages[42]
+    assert provider.trash(mail) is False
+    assert fake.moves == []
+    action: ActionRecord = store.list_actions()[0]
+    assert action.status == "failed"
+    assert "no longer in INBOX" in action.detail
+
+
+def test_flag_of_uid_missing_from_inbox_fails_without_storing(tmp_path: Path) -> None:
+    """A vanished UID is not flagged and the failure is logged.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake: FakeImap = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail: MailItem = build_inbox_mail(provider)
+    del fake.messages[42]
+    assert provider.flag_important(mail) is False
+    assert fake.stores == []
+    assert "no longer in INBOX" in store.list_actions()[0].detail
 
 
 def test_mutation_refused_after_uidvalidity_change(tmp_path: Path) -> None:
