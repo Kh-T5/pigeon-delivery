@@ -22,7 +22,12 @@ from pigeon.config import Settings
 from pigeon.gmail.auth import fetch_profile_address, get_service
 from pigeon.pipeline import FetchResult, RunSummary
 from pigeon.providers.base import MailProvider, ProviderSet
-from pigeon.providers.factory import build_provider, build_providers, gmail_token_path
+from pigeon.providers.factory import (
+    build_provider,
+    build_providers,
+    close_providers,
+    gmail_token_path,
+)
 from pigeon.providers.imap import open_imap
 from pigeon.store import Approval, Store
 from pigeon.swarm.schema import ACCOUNT_ID_PATTERN, MailItem
@@ -463,8 +468,8 @@ def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
     providers: ProviderSet
     errors: dict[str, str]
     providers, errors = build_providers(accounts, settings, store, httpx.Client())
-    fetch: FetchResult = fetch_for_run(providers, store, settings, unavailable=errors)
     try:
+        fetch: FetchResult = fetch_for_run(providers, store, settings, unavailable=errors)
         summary: RunSummary = run_pipeline(
             settings=settings,
             fetch=fetch,
@@ -475,6 +480,8 @@ def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
         )
     except RunInProgress as error:
         sys.exit(str(error))
+    finally:
+        close_providers(list(providers.values()))
     _print_summary(summary)
     sys.exit(run_exit_code(summary))
 
@@ -514,9 +521,10 @@ def _cmd_approve(
 
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
     http: httpx.Client = httpx.Client()
+    built: list[MailProvider] = []
 
     def provider_for(account_id: str) -> MailProvider:
-        """Build the provider of an account.
+        """Build the provider of an account and remember it so it is closed afterwards.
 
         Args:
             account_id: Account identifier.
@@ -531,12 +539,16 @@ def _cmd_approve(
         account: Account | None = registry.get(account_id)
         if account is None:
             raise KeyError(f"unknown account {account_id}")
-        return build_provider(account, settings, store, http)
+        provider: MailProvider = build_provider(account, settings, store, http)
+        built.append(provider)
+        return provider
 
     try:
         result: Approval = resolve_approval(store, provider_for, arguments.id, arguments.yes)
     except (KeyError, ValueError) as error:
         sys.exit(str(error.args[0]) if error.args else str(error))
+    finally:
+        close_providers(built)
     print(f"approval {result.id}: {result.status}")
 
 

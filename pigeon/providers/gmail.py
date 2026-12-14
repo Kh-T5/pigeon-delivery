@@ -137,3 +137,10 @@ class GmailProvider:
             reply_to.thread_id if reply_to.account_id == self.account.id else None
         )
         return self._actions.create_draft(reply_to, body, self.account.address, thread_id)
+
+    def close(self) -> None:
+        """Release resources; the Gmail service holds no session that needs closing.
+
+        Returns:
+            None.
+        """

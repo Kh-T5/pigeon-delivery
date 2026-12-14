@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import imaplib
+import logging
 import smtplib
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from pigeon.providers.base import MailProvider, ProviderSet
 from pigeon.providers.gmail import GmailProvider
 from pigeon.providers.imap import ImapProvider, open_imap, open_smtp
 from pigeon.store import Store
+
+log: logging.Logger = logging.getLogger(__name__)
 
 
 def gmail_token_path(settings: Settings, account_id: str) -> Path:
@@ -98,3 +101,19 @@ def build_providers(
         except Exception as error:  # noqa: BLE001
             errors[account.id] = f"{type(error).__name__}: {error}"
     return providers, errors
+
+
+def close_providers(providers: list[MailProvider]) -> None:
+    """Close every provider, never raising, so one failure cannot leak the others.
+
+    Args:
+        providers: The providers to close.
+
+    Returns:
+        None.
+    """
+    for provider in providers:
+        try:
+            provider.close()
+        except Exception:
+            log.exception("closing provider %s failed", provider.account.id)

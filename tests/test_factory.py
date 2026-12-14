@@ -132,3 +132,48 @@ def test_build_provider_imap_uses_stored_password(
         make_imap(), Settings(), Store(tmp_path / "pigeon.db"), httpx.Client()
     )
     assert isinstance(provider, ImapProvider)
+
+
+class FailingCloseProvider:
+    """Provider fake whose close raises, to check that the others are still closed.
+
+    Attributes:
+        account: Account served.
+        closed: Number of close calls.
+    """
+
+    def __init__(self, account: Account, fails: bool) -> None:
+        """Configure the failure.
+
+        Args:
+            account: Account served.
+            fails: Whether `close` raises.
+        """
+        self.account: Account = account
+        self.fails: bool = fails
+        self.closed: int = 0
+
+    def close(self) -> None:
+        """Count the call and raise when configured.
+
+        Returns:
+            None.
+
+        Raises:
+            RuntimeError: When configured to fail.
+        """
+        self.closed += 1
+        if self.fails:
+            raise RuntimeError("boom")
+
+
+def test_close_providers_closes_all_despite_failure() -> None:
+    """One provider failing to close never prevents the others from closing.
+
+    Returns:
+        None.
+    """
+    failing: FailingCloseProvider = FailingCloseProvider(make_gmail(), True)
+    healthy: FailingCloseProvider = FailingCloseProvider(make_imap(), False)
+    factory.close_providers([failing, healthy])  # type: ignore[list-item]
+    assert (failing.closed, healthy.closed) == (1, 1)

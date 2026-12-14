@@ -244,6 +244,24 @@ class ImapProvider:
                         raise
             raise RuntimeError("unreachable")
 
+    def close(self) -> None:
+        """Log out and drop the IMAP connection, if any.
+
+        Idempotent, never raises, and safe when the provider never connected.
+
+        Returns:
+            None.
+        """
+        with self._lock:
+            connection: imaplib.IMAP4 | None = self._connection
+            self._connection = None
+        if connection is None:
+            return
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            return
+
     def resolve_folder(self, role: FolderRole) -> str | None:
         """Find the folder that plays a role, preferring the configured override.
 

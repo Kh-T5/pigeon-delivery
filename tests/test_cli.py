@@ -1,6 +1,7 @@
 """Tests for the command line: account management and helpers, with no mailbox access."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -11,7 +12,8 @@ from pigeon.accounts.registry import AccountRegistry
 from pigeon.cli import run_exit_code
 from pigeon.config import Settings
 from pigeon.gmail.auth import write_token
-from pigeon.pipeline import RunSummary
+from pigeon.pipeline import FetchResult, RunSummary
+from pigeon.providers.base import ProviderSet
 from pigeon.store import Store
 from tests.test_store import make_mail
 
@@ -319,3 +321,114 @@ def test_cli_approve_prints_auth_required(
     with pytest.raises(SystemExit) as raised:
         cli.main(["approve", str(approval_id), "--yes"])
     assert raised.value.code == "run `pigeon accounts auth work` first"
+
+
+class ClosableProvider:
+    """Provider fake that counts closes and accepts every trash.
+
+    Attributes:
+        closed: Number of close calls.
+    """
+
+    def __init__(self) -> None:
+        """Start with no close calls."""
+        self.closed: int = 0
+
+    def close(self) -> None:
+        """Count a close call.
+
+        Returns:
+            None.
+        """
+        self.closed += 1
+
+    def trash(self, mail: Any) -> bool:
+        """Accept the trash call.
+
+        Args:
+            mail: The mail to trash, ignored.
+
+        Returns:
+            Always True.
+        """
+        return True
+
+
+@pytest.mark.parametrize("pipeline_fails", [False, True])
+def test_cli_run_closes_providers(
+    monkeypatch: pytest.MonkeyPatch, environment: Settings, pipeline_fails: bool
+) -> None:
+    """A live run builds the providers once and closes them, even when the pipeline fails.
+
+    Args:
+        monkeypatch: Pytest fixture used to stub the factory, swarm and pipeline.
+        environment: Settings pointing at the temporary directory.
+        pipeline_fails: Whether the pipeline raises.
+    """
+    AccountRegistry(environment.accounts_path).add(
+        Account(id="work", provider="gmail", address="me@example.com")
+    )
+    provider: ClosableProvider = ClosableProvider()
+    builds: list[int] = []
+
+    def fake_build_providers(*unused_arguments: Any) -> tuple[ProviderSet, dict[str, str]]:
+        """Count the build and return the fake provider.
+
+        Args:
+            *unused_arguments: Accounts, settings, store and HTTP client, ignored.
+
+        Returns:
+            The providers and no failures.
+        """
+        builds.append(1)
+        return {"work": provider}, {}  # type: ignore[dict-item]
+
+    def fake_run_pipeline(**keyword_arguments: Any) -> RunSummary:
+        """Return a summary or fail.
+
+        Args:
+            **keyword_arguments: The pipeline arguments, ignored.
+
+        Returns:
+            A fixed summary.
+
+        Raises:
+            RuntimeError: When the test asks the pipeline to fail.
+        """
+        if pipeline_fails:
+            raise RuntimeError("boom")
+        return RunSummary(run_id="r1")
+
+    monkeypatch.setattr(cli, "build_providers", fake_build_providers)
+    monkeypatch.setattr(cli, "_swarm", lambda settings: object())
+    monkeypatch.setattr(
+        "pigeon.pipeline.fetch_for_run",
+        lambda *arguments, **keyword_arguments: FetchResult(mails=[], synced={}, errors={}),
+    )
+    monkeypatch.setattr("pigeon.pipeline.run_pipeline", fake_run_pipeline)
+    expected: type[BaseException] = RuntimeError if pipeline_fails else SystemExit
+    with pytest.raises(expected):
+        cli.main(["run"])
+    assert builds == [1]
+    assert provider.closed == 1
+
+
+def test_cli_approve_closes_its_provider(
+    monkeypatch: pytest.MonkeyPatch, environment: Settings
+) -> None:
+    """An approval closes the provider it built.
+
+    Args:
+        monkeypatch: Pytest fixture used to stub the provider factory.
+        environment: Settings pointing at the temporary directory.
+    """
+    AccountRegistry(environment.accounts_path).add(
+        Account(id="work", provider="gmail", address="me@example.com")
+    )
+    provider: ClosableProvider = ClosableProvider()
+    monkeypatch.setattr(cli, "build_provider", lambda *arguments: provider)
+    store: Store = Store(environment.db_path)
+    store.upsert_mail(make_mail("work:m1"))
+    approval_id: int = store.add_approval("work:m1", "delete", ["ad"])
+    cli.main(["approve", str(approval_id), "--yes"])
+    assert provider.closed == 1

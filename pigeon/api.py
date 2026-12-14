@@ -29,7 +29,7 @@ from pigeon.pipeline import (
     run_pipeline,
 )
 from pigeon.providers.base import MailProvider, ProviderSet
-from pigeon.providers.factory import build_provider
+from pigeon.providers.factory import build_provider, build_providers, close_providers
 from pigeon.reply import save_draft
 from pigeon.store import ActionRecord, Approval, RunRecord, Store
 from pigeon.swarm.schema import (
@@ -60,7 +60,8 @@ class Deps:
             unknown account and 503 when the account has no authorization.
         swarm: Returns the batch runner.
         reply: Returns the reply assistant.
-        fetch: Fetches the mails of all accounts for one run.
+        fetch: Fetches the mails of all accounts for one run from the providers the run built
+            and the reasons for the accounts that could not be built.
         now: Returns the current time.
     """
 
@@ -71,7 +72,7 @@ class Deps:
     provider_for: Callable[[str], MailProvider]
     swarm: Callable[[], Any]
     reply: Callable[[], Any]
-    fetch: Callable[[], FetchResult]
+    fetch: Callable[[ProviderSet, dict[str, str]], FetchResult]
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -285,7 +286,25 @@ def create_app(deps: Deps) -> FastAPI:
             raise KeyError(f"approval {approval_id} not found")
         if approval.status != "pending":
             raise ValueError(f"approval {approval_id} is already {approval.status}")
-        return resolve_approval(store, approval_provider_for, approval_id, approve)
+        built: list[MailProvider] = []
+
+        def tracked_provider_for(account_id: str) -> MailProvider:
+            """Build the provider of an account and remember it so it is closed afterwards.
+
+            Args:
+                account_id: Account the mail of the approval belongs to.
+
+            Returns:
+                The provider.
+            """
+            provider: MailProvider = approval_provider_for(account_id)
+            built.append(provider)
+            return provider
+
+        try:
+            return resolve_approval(store, tracked_provider_for, approval_id, approve)
+        finally:
+            close_providers(built)
 
     @app.get("/accounts", response_model=list[AccountOut])
     def get_accounts() -> list[AccountOut]:
@@ -477,16 +496,21 @@ def create_app(deps: Deps) -> FastAPI:
                 if store.has_running_run():
                     raise HTTPException(409, "run already in progress")
                 swarm: Any = deps.swarm()
-                providers: ProviderSet | None = None if dry_run else deps.providers()[0]
-                fetch: FetchResult = deps.fetch()
-                return run_pipeline(
-                    settings=deps.settings,
-                    fetch=fetch,
-                    swarm=swarm,
-                    store=store,
-                    providers=providers,
-                    dry_run=dry_run,
-                )
+                providers: ProviderSet
+                unavailable: dict[str, str]
+                providers, unavailable = deps.providers()
+                try:
+                    fetch: FetchResult = deps.fetch(providers, unavailable)
+                    return run_pipeline(
+                        settings=deps.settings,
+                        fetch=fetch,
+                        swarm=swarm,
+                        store=store,
+                        providers=None if dry_run else providers,
+                        dry_run=dry_run,
+                    )
+                finally:
+                    close_providers(list(providers.values()))
             except RunInProgress as error:
                 raise HTTPException(409, str(error)) from error
             finally:
@@ -531,14 +555,18 @@ def create_app(deps: Deps) -> FastAPI:
         target_account_id: str = body.account_id or mail.account_id
         if target_account_id not in {account.id for account in deps.accounts()}:
             raise HTTPException(422, f"unknown account {target_account_id}")
+        provider: MailProvider | None = None
         try:
-            provider: MailProvider = deps.provider_for(target_account_id)
+            provider = deps.provider_for(target_account_id)
             draft_id: str | None = save_draft(provider, mail, body.body)
         except HTTPException:
             raise
         except Exception as error:
             log.exception("draft failed")
             raise HTTPException(502, f"draft failed: {error}") from error
+        finally:
+            if provider is not None:
+                close_providers([provider])
         if draft_id is None:
             raise HTTPException(502, "draft failed")
         return DraftOut(draft_id=draft_id, account_id=target_account_id)
@@ -602,14 +630,7 @@ def build_deps(settings: Settings) -> Deps:
             The providers by account id, and the `<ExceptionName>: <message>` reasons by
             account id for the accounts that could not be built.
         """
-        available: ProviderSet = {}
-        unavailable: dict[str, str] = {}
-        for account in accounts():
-            try:
-                available[account.id] = build_provider(account, settings, store, http)
-            except Exception as error:  # noqa: BLE001
-                unavailable[account.id] = f"{type(error).__name__}: {error}"
-        return available, unavailable
+        return build_providers(accounts(), settings, store, http)
 
     def provider_for(account_id: str) -> MailProvider:
         """Return the provider of an account.
@@ -691,15 +712,16 @@ def build_deps(settings: Settings) -> Deps:
 
         return once("reply", make)
 
-    def fetch() -> FetchResult:
+    def fetch(available: ProviderSet, unavailable: dict[str, str]) -> FetchResult:
         """Fetch the mails of all accounts for one run.
+
+        Args:
+            available: The providers the run built, by account id.
+            unavailable: The reasons for the accounts that could not be built.
 
         Returns:
             The fetch result.
         """
-        available: ProviderSet
-        unavailable: dict[str, str]
-        available, unavailable = providers()
         return fetch_for_run(available, store, settings, unavailable=unavailable)
 
     return Deps(

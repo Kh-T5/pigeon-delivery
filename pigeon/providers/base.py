@@ -24,6 +24,8 @@ class MailProvider(Protocol):
     - ``create_draft`` saves the draft in ``self.account`` with
       ``From = account.address``. It passes a thread id only when
       ``reply_to.account_id == account.id``. It never sends.
+    - ``close`` releases the connection, is idempotent, never raises and is safe when the
+      provider never connected. Callers invoke it after each run or approval.
     - ``prepare`` may raise. It is called once per live run before any mutation.
 
     Attributes:
@@ -118,6 +120,16 @@ class MailProvider(Protocol):
 
         Returns:
             The provider draft id, or None on failure.
+        """
+        ...
+
+    def close(self) -> None:
+        """Release the mailbox connection of this provider.
+
+        Idempotent, never raises, and safe when the provider never connected.
+
+        Returns:
+            None.
         """
         ...
 

@@ -191,6 +191,19 @@ def test_gmail_provider_satisfies_protocol(provider: GmailProvider) -> None:
     assert isinstance(provider, MailProvider)
 
 
+def test_close_is_idempotent_and_never_raises(provider: GmailProvider) -> None:
+    """Closing a Gmail provider any number of times does nothing and does not raise.
+
+    Args:
+        provider: The provider fixture.
+
+    Returns:
+        None.
+    """
+    provider.close()
+    provider.close()
+
+
 def test_fetch_recent_leaves_sent_signal_false(
     provider: GmailProvider, service: FakeGmail
 ) -> None:

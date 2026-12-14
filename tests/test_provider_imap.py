@@ -201,6 +201,38 @@ class FakeImap:
         return ("OK", [(header.encode(), raw), b")"])
 
 
+class LogoutImap:
+    """Connection stand-in that counts logouts and can fail them.
+
+    Attributes:
+        logouts: Number of logout calls received.
+        error: Exception raised by logout when set.
+    """
+
+    def __init__(self, error: Exception | None = None) -> None:
+        """Configure the logout failure.
+
+        Args:
+            error: Exception raised by `logout`, or None.
+        """
+        self.logouts: int = 0
+        self.error: Exception | None = error
+
+    def logout(self) -> tuple[str, list[bytes]]:
+        """Count the logout and raise the configured error.
+
+        Returns:
+            A fixed BYE response.
+
+        Raises:
+            Exception: The configured error.
+        """
+        self.logouts += 1
+        if self.error is not None:
+            raise self.error
+        return "BYE", [b"bye"]
+
+
 class FakeSmtp:
     """Minimal smtplib stand-in that records sent messages.
 
@@ -949,3 +981,94 @@ def test_unsubscribe_archive_folder_resolution_error_keeps_unsubscribe(tmp_path:
     assert store.was_unsubscribed("home", "bob@example.com") is True
     statuses: dict[str, str] = {action.action: action.status for action in store.list_actions()}
     assert statuses == {"unsubscribe": "ok", "archive": "failed"}
+
+
+def build_closable_provider(tmp_path: Path, connection: LogoutImap) -> ImapProvider:
+    """Build a provider whose connection factory returns a logout-counting stand-in.
+
+    Args:
+        tmp_path: Temporary directory for the store.
+        connection: The connection the provider receives.
+
+    Returns:
+        The provider.
+    """
+
+    def connect() -> imaplib.IMAP4:
+        """Return the stand-in typed as a connection.
+
+        Returns:
+            The stand-in.
+        """
+        return connection  # type: ignore[return-value]
+
+    def refuse_smtp() -> smtplib.SMTP:
+        """Fail because SMTP is not used.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            AssertionError: Always.
+        """
+        raise AssertionError("smtp must not be used")
+
+    return ImapProvider(
+        account=make_account(),
+        connect=connect,
+        smtp_connect=refuse_smtp,
+        store=Store(tmp_path / "pigeon.db"),
+        http=httpx.Client(),
+        body_limit=1000,
+        now=lambda: NOW,
+    )
+
+
+def test_close_logs_out_once_and_is_idempotent(tmp_path: Path) -> None:
+    """Closing logs out the live connection once; a second close does nothing.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    connection: LogoutImap = LogoutImap()
+    provider: ImapProvider = build_closable_provider(tmp_path, connection)
+    provider._run(lambda live: None)
+    provider.close()
+    provider.close()
+    assert connection.logouts == 1
+
+
+def test_close_without_connection_is_safe(tmp_path: Path) -> None:
+    """Closing a provider that never connected does nothing and does not raise.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    connection: LogoutImap = LogoutImap()
+    build_closable_provider(tmp_path, connection).close()
+    assert connection.logouts == 0
+
+
+@pytest.mark.parametrize("error", [imaplib.IMAP4.abort("gone"), OSError("reset")])
+def test_close_swallows_logout_failure(tmp_path: Path, error: Exception) -> None:
+    """A failing logout is swallowed and the connection is dropped.
+
+    Args:
+        tmp_path: Temporary directory.
+        error: Exception raised by the logout.
+
+    Returns:
+        None.
+    """
+    connection: LogoutImap = LogoutImap(error)
+    provider: ImapProvider = build_closable_provider(tmp_path, connection)
+    provider._run(lambda live: None)
+    provider.close()
+    provider.close()
+    assert connection.logouts == 1

@@ -16,6 +16,7 @@ from pigeon.accounts.registry import AccountRegistry
 from pigeon.api import Deps, build_deps, create_app
 from pigeon.config import Settings
 from pigeon.pipeline import FetchResult, RunSummary
+from pigeon.providers.base import ProviderSet
 from pigeon.store import Store
 from pigeon.swarm.schema import Decision, MailItem, Signals, split_mail_id
 
@@ -72,6 +73,15 @@ class FakeActions:
         self.draft_id = draft_id
         self.trash_ok = trash_ok
         self.trashed = []
+        self.closed: int = 0
+
+    def close(self) -> None:
+        """Count a close call.
+
+        Returns:
+            None.
+        """
+        self.closed += 1
 
     def trash(self, mail: MailItem) -> bool:
         """Record a trash call.
@@ -149,8 +159,12 @@ def actions() -> FakeActions:
     return FakeActions()
 
 
-def empty_fetch() -> FetchResult:
+def empty_fetch(available: ProviderSet, unavailable: dict[str, str]) -> FetchResult:
     """Build a fetch result without mails, accounts or errors.
+
+    Args:
+        available: Providers of the run, ignored.
+        unavailable: Reasons for the unavailable accounts, ignored.
 
     Returns:
         The empty fetch result.
@@ -460,9 +474,8 @@ def test_post_runs_dry_run(store: Store, monkeypatch: pytest.MonkeyPatch, tmp_pa
     deps: Deps = make_deps(
         store,
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        providers=lambda: pytest.fail("no providers on a dry run"),
         swarm=lambda: swarm,
-        fetch=lambda: fetch,
+        fetch=lambda available, unavailable: fetch,
     )
     test_client: TestClient = TestClient(create_app(deps))
     response: Response = test_client.post("/runs", json={"dry_run": True})
@@ -530,6 +543,126 @@ def test_post_runs_live_uses_providers(
     assert client.post("/runs", json={"dry_run": False}).status_code == 200
     assert seen["providers"] == {"work": actions}
     assert seen["dry_run"] is False
+
+
+def test_post_runs_builds_providers_once_and_closes_each(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live run builds each account's provider once, uses it for fetch and apply, and closes it.
+
+    Args:
+        store: The store fixture.
+        monkeypatch: Pytest fixture used to stub the pipeline.
+
+    Returns:
+        None.
+    """
+    fleet: dict[str, FakeActions] = {"work": FakeActions(), "home": FakeActions()}
+    builds: list[int] = []
+    fetched: list[ProviderSet] = []
+    seen: dict[str, Any] = {}
+
+    def build_fleet() -> tuple[ProviderSet, dict[str, str]]:
+        """Count the build and return the fleet.
+
+        Returns:
+            The fleet and no failures.
+        """
+        builds.append(1)
+        return dict(fleet), {}
+
+    def record_fetch(available: ProviderSet, unavailable: dict[str, str]) -> FetchResult:
+        """Remember the providers used for fetching.
+
+        Args:
+            available: Providers of the run.
+            unavailable: Reasons for the unavailable accounts, ignored.
+
+        Returns:
+            An empty fetch result.
+        """
+        fetched.append(available)
+        return empty_fetch(available, unavailable)
+
+    monkeypatch.setattr(
+        "pigeon.api.run_pipeline",
+        lambda **keyword_arguments: seen.update(keyword_arguments) or RunSummary(run_id="r2"),
+    )
+    deps: Deps = make_deps(store, providers=build_fleet, fetch=record_fetch)
+    assert TestClient(create_app(deps)).post("/runs", json={"dry_run": False}).status_code == 200
+    assert len(builds) == 1
+    assert fetched[0] is not None
+    assert seen["providers"] is not None
+    assert set(fetched[0]) == set(seen["providers"]) == {"work", "home"}
+    assert [provider.closed for provider in fleet.values()] == [1, 1]
+
+
+def test_post_runs_closes_providers_when_pipeline_fails(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Providers are closed even when the pipeline raises.
+
+    Args:
+        store: The store fixture.
+        monkeypatch: Pytest fixture used to make the pipeline fail.
+
+    Returns:
+        None.
+    """
+    provider: FakeActions = FakeActions()
+
+    def failing_pipeline(**keyword_arguments: Any) -> RunSummary:
+        """Fail like a crashing pipeline.
+
+        Args:
+            **keyword_arguments: The arguments of `run_pipeline`, ignored.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("pigeon.api.run_pipeline", failing_pipeline)
+    client: TestClient = TestClient(create_app(make_deps(store, provider)), raise_server_exceptions=False)
+    assert client.post("/runs", json={"dry_run": False}).status_code == 500
+    assert provider.closed == 1
+
+
+def test_approval_closes_its_provider(client: TestClient, store: Store, actions: FakeActions) -> None:
+    """An approval closes the provider it built.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+        actions: The provider fake used by the test.
+
+    Returns:
+        None.
+    """
+    seed(store)
+    approval_id: int = store.add_approval("work:m3", "delete", ["stale"])
+    assert client.post(f"/approvals/{approval_id}", json={"approve": True}).status_code == 200
+    assert actions.closed == 1
+
+
+def test_draft_closes_its_provider(client: TestClient, store: Store, actions: FakeActions) -> None:
+    """Saving a draft closes the provider it used.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+        actions: The provider fake used by the test.
+
+    Returns:
+        None.
+    """
+    seed(store)
+    response: Response = client.post("/mails/work:m1/draft", json={"body": "hi"})
+    assert response.status_code == 200
+    assert actions.closed == 1
 
 
 def test_post_runs_503_without_provisioning(store: Store) -> None:
@@ -710,7 +843,7 @@ def test_post_runs_409_when_run_in_progress_elsewhere(store: Store, tmp_path: Pa
     deps: Deps = make_deps(
         store,
         settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
-        fetch=lambda: pytest.fail("must not fetch"),
+        fetch=lambda available, unavailable: pytest.fail("must not fetch"),
     )
     response: Response = TestClient(create_app(deps)).post("/runs", json={"dry_run": True})
     assert response.status_code == 409
@@ -1047,9 +1180,10 @@ def real_deps_with_registry(
         Returns:
             A new object holding the account.
         """
-        return SimpleNamespace(account=account)
+        return SimpleNamespace(account=account, close=lambda: None)
 
     monkeypatch.setattr("pigeon.api.build_provider", build_fake_provider)
+    monkeypatch.setattr("pigeon.providers.factory.build_provider", build_fake_provider)
     return build_deps(settings), registry
 
 
