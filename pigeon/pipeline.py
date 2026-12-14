@@ -6,7 +6,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -161,7 +161,7 @@ def fetch_for_run(
                     result.errors[account_id] = describe_error(error)
     result.errors.update(unavailable or {})
     result.mails.sort(key=lambda mail: mail.date, reverse=True)
-    fill_sent_signals(result.mails, providers)
+    fill_sent_signals(result.mails, providers, unchecked_accounts=result.errors)
     return result
 
 
@@ -199,44 +199,60 @@ def _fetch_account(
     return mails
 
 
-def fill_sent_signals(mails: list[MailItem], providers: ProviderSet) -> None:
+def fill_sent_signals(
+    mails: list[MailItem],
+    providers: ProviderSet,
+    unchecked_accounts: Collection[str] = (),
+) -> None:
     """Set `user_has_sent_to_sender` on each mail when any account sent to its sender.
 
-    Each distinct sender is looked up once, stopping at the first provider that says yes. A
-    provider that raises counts as yes (fail-safe: it only makes the unsubscribe gate
-    stricter) and the error is logged.
+    Each distinct sender is looked up once, stopping at the first provider that says yes. The
+    signal is fail-safe: an account that could not be checked counts as yes, which only makes
+    the unsubscribe gate stricter. When `unchecked_accounts` is not empty, every mail gets
+    the signal without asking any provider. A provider that raises is logged once and is not
+    asked again during this call; it counts as yes for every remaining sender.
 
     Args:
         mails: Fetched mails, updated in place.
         providers: The providers of all accounts.
+        unchecked_accounts: Accounts known to be unreachable, for example because their fetch
+            failed. They are never asked.
 
     Returns:
         None.
     """
     verdicts: dict[str, bool] = {}
+    failed_accounts: set[str] = set()
     for mail in mails:
         if mail.from_addr not in verdicts:
-            verdicts[mail.from_addr] = _sent_by_any_account(mail.from_addr, providers)
+            verdicts[mail.from_addr] = bool(unchecked_accounts) or _sent_by_any_account(
+                mail.from_addr, providers, failed_accounts
+            )
         if verdicts[mail.from_addr]:
             mail.signals.user_has_sent_to_sender = True
 
 
-def _sent_by_any_account(address: str, providers: ProviderSet) -> bool:
+def _sent_by_any_account(address: str, providers: ProviderSet, failed_accounts: set[str]) -> bool:
     """Tell whether any provider sent mail to an address, treating errors as yes.
 
     Args:
         address: Lowercase sender address.
         providers: The providers of all accounts.
+        failed_accounts: Accounts whose lookup already raised during this call. Updated in
+            place: a provider that raises is added and the error is logged once.
 
     Returns:
-        True when a provider answers yes or raises.
+        True when a provider answers yes, raises now, or raised on an earlier lookup.
     """
     for account_id, provider in providers.items():
+        if account_id in failed_accounts:
+            return True
         try:
             if provider.has_sent_to(address):
                 return True
         except Exception:
             log.exception("sent lookup failed for account %s, assuming yes", account_id)
+            failed_accounts.add(account_id)
             return True
     return False
 

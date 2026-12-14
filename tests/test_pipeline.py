@@ -164,6 +164,7 @@ class FakeProvider:
         fetch_error: Exception raised by `fetch_recent` when set.
         sent_to: Addresses this account has sent to.
         sent_error: Exception raised by `has_sent_to` when set.
+        sent_lookups: Addresses passed to `has_sent_to`, in order.
         prepare_error: Exception raised by `prepare` when set.
         trash_ok: Outcome returned by `trash`.
         trash_hook: Called with the mail before `trash` records its call.
@@ -187,6 +188,7 @@ class FakeProvider:
         self.fetch_error: Exception | None = None
         self.sent_to: set[str] = set()
         self.sent_error: Exception | None = None
+        self.sent_lookups: list[str] = []
         self.prepare_error: Exception | None = None
         self.trash_ok: bool = True
         self.trash_hook: Callable[[MailItem], None] | None = None
@@ -234,6 +236,7 @@ class FakeProvider:
         Raises:
             Exception: The configured sent error.
         """
+        self.sent_lookups.append(address)
         if self.sent_error is not None:
             raise self.sent_error
         return address in self.sent_to
@@ -793,6 +796,52 @@ def test_sent_signal_fail_safe_on_provider_error(
     fill_sent_signals(mails, fleet)
     assert mails[0].signals.user_has_sent_to_sender is True
     assert "sent lookup failed for account work" in caplog.text
+
+
+def test_failed_fetch_account_is_never_asked_for_sent_signal(store: Store) -> None:
+    """An account whose fetch failed is not queried and its senders count as sent to.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["home"].fetch_error = RuntimeError("imap down")
+    fleet["work"].mails = load_mails()[:2]
+    result: FetchResult = fetch_for_run(fleet, store, Settings(), now=NOW)
+    assert "home" in result.errors
+    assert fleet["home"].sent_lookups == []
+    assert fleet["work"].sent_lookups == []
+    assert [mail.signals.user_has_sent_to_sender for mail in result.mails] == [True, True]
+
+
+def test_raising_provider_is_asked_once_across_many_senders(
+    store: Store, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider that raises is called once; every later sender counts as sent to.
+
+    Args:
+        store: The store fixture.
+        caplog: Pytest log capture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["work"].sent_error = RuntimeError("imap down")
+    template: MailItem = load_mails()[0]
+    mails: list[MailItem] = [
+        template.model_copy(
+            deep=True, update={"id": f"m{index}", "from_addr": f"s{index}@x.example"}
+        )
+        for index in range(50)
+    ]
+    fill_sent_signals(mails, fleet)
+    assert len(fleet["work"].sent_lookups) == 1
+    assert all(mail.signals.user_has_sent_to_sender for mail in mails)
+    assert caplog.text.count("sent lookup failed for account work") == 1
 
 
 def test_fetch_window_covers_gap_since_last_sync() -> None:
