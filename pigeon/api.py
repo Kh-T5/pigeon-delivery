@@ -40,7 +40,7 @@ from pigeon.swarm.schema import (
     UnsubscribeInfo,
 )
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -141,6 +141,15 @@ class MailDetailOut(MailOut):
 
 
 class DigestOut(BaseModel):
+    """The digest of the latest finished run.
+
+    Attributes:
+        run_id: Identifier of the run.
+        finished_at: When the run finished, or None.
+        digest: Digest text of the run.
+        flagged: Today's flagged mails.
+    """
+
     run_id: str
     finished_at: datetime | None
     digest: str
@@ -148,15 +157,37 @@ class DigestOut(BaseModel):
 
 
 class ApprovalIn(BaseModel):
+    """Request to resolve one approval.
+
+    Attributes:
+        approve: True to approve, False to reject.
+    """
+
     approve: bool
 
 
 class BatchIn(BaseModel):
+    """Request to resolve several approvals with one decision.
+
+    Attributes:
+        ids: Approval identifiers.
+        approve: True to approve all, False to reject all.
+    """
+
     ids: list[int]
     approve: bool
 
 
 class BatchItemOut(BaseModel):
+    """Outcome of one approval in a batch.
+
+    Attributes:
+        id: Approval identifier.
+        ok: Whether the approval was resolved.
+        approval: The approval in its final state, when resolved.
+        error: The failure reason, when not resolved.
+    """
+
     id: int
     ok: bool
     approval: Approval | None = None
@@ -164,10 +195,22 @@ class BatchItemOut(BaseModel):
 
 
 class RunIn(BaseModel):
+    """Request to run the pipeline.
+
+    Attributes:
+        dry_run: True to run without side effects on the mailbox.
+    """
+
     dry_run: bool
 
 
 class ChatIn(BaseModel):
+    """Request to chat about a mail.
+
+    Attributes:
+        message: The user message.
+    """
+
     message: str
 
 
@@ -208,7 +251,7 @@ def _mail_out(mail: MailItem, decision: Decision | None) -> MailOut:
     return MailOut(**mail.model_dump(exclude={"body", "native_id"}), decision=decision)
 
 
-def create_app(deps: Deps) -> FastAPI:
+def create_app(dependencies: Deps) -> FastAPI:
     """Build the FastAPI application over a set of dependencies.
 
     The API only accepts local Host headers, which blocks DNS-rebinding pages from reaching
@@ -216,7 +259,7 @@ def create_app(deps: Deps) -> FastAPI:
     "batch" is not parsed as an id.
 
     Args:
-        deps: The dependencies the endpoints use.
+        dependencies: The dependencies the endpoints use.
 
     Returns:
         The configured application.
@@ -225,7 +268,7 @@ def create_app(deps: Deps) -> FastAPI:
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
     )
-    store: Store = deps.store
+    store: Store = dependencies.store
     run_lock: threading.Lock = threading.Lock()
 
     def need_mail(mail_id: str) -> MailItem:
@@ -258,7 +301,7 @@ def create_app(deps: Deps) -> FastAPI:
             HTTPException: 503 naming the account when it is not registered or not authorized.
         """
         try:
-            return deps.provider_for(account_id)
+            return dependencies.provider_for(account_id)
         except HTTPException as error:
             if error.status_code == 404:
                 raise HTTPException(
@@ -320,7 +363,7 @@ def create_app(deps: Deps) -> FastAPI:
                 address=account.address,
                 display_name=account.display_name,
             )
-            for account in deps.accounts()
+            for account in dependencies.accounts()
         ]
 
     @app.get("/digest/today", response_model=DigestOut)
@@ -339,7 +382,7 @@ def create_app(deps: Deps) -> FastAPI:
         run: RunRecord | None = store.latest_finished_run()
         if run is None:
             raise HTTPException(404, "no run yet")
-        since: datetime = deps.now() - timedelta(hours=max(deps.settings.lookback_hours, 24))
+        since: datetime = dependencies.now() - timedelta(hours=max(dependencies.settings.lookback_hours, 24))
         flagged: list[MailOut] = [
             _mail_out(mail, decision)
             for mail, decision in store.list_mails(flagged=True, since=since, account_ids=account)
@@ -420,7 +463,7 @@ def create_app(deps: Deps) -> FastAPI:
             except HTTPException as error:
                 results.append(BatchItemOut(id=approval_id, ok=False, error=str(error.detail)))
             except Exception as error:
-                log.exception("approval %s failed", approval_id)
+                logger.exception("approval %s failed", approval_id)
                 results.append(BatchItemOut(id=approval_id, ok=False, error=str(error)))
         return results
 
@@ -495,14 +538,14 @@ def create_app(deps: Deps) -> FastAPI:
             try:
                 if store.has_running_run():
                     raise HTTPException(409, "run already in progress")
-                swarm: Any = deps.swarm()
+                swarm: Any = dependencies.swarm()
                 providers: ProviderSet
                 unavailable: dict[str, str]
-                providers, unavailable = deps.providers()
+                providers, unavailable = dependencies.providers()
                 try:
-                    fetch: FetchResult = deps.fetch(providers, unavailable)
+                    fetch: FetchResult = dependencies.fetch(providers, unavailable)
                     return run_pipeline(
-                        settings=deps.settings,
+                        settings=dependencies.settings,
                         fetch=fetch,
                         swarm=swarm,
                         store=store,
@@ -530,7 +573,7 @@ def create_app(deps: Deps) -> FastAPI:
             A plain-text stream.
         """
         mail: MailItem = need_mail(mail_id)
-        reply: Any = deps.reply()
+        reply: Any = dependencies.reply()
         chunks: Any = reply.chat(mail, store.get_decision(mail_id), body.message)
         return StreamingResponse(chunks, media_type="text/plain; charset=utf-8")
 
@@ -553,16 +596,16 @@ def create_app(deps: Deps) -> FastAPI:
         """
         mail: MailItem = need_mail(mail_id)
         target_account_id: str = body.account_id or mail.account_id
-        if target_account_id not in {account.id for account in deps.accounts()}:
+        if target_account_id not in {account.id for account in dependencies.accounts()}:
             raise HTTPException(422, f"unknown account {target_account_id}")
         provider: MailProvider | None = None
         try:
-            provider = deps.provider_for(target_account_id)
+            provider = dependencies.provider_for(target_account_id)
             draft_id: str | None = save_draft(provider, mail, body.body)
         except HTTPException:
             raise
         except Exception as error:
-            log.exception("draft failed")
+            logger.exception("draft failed")
             raise HTTPException(502, f"draft failed: {error}") from error
         finally:
             if provider is not None:
@@ -592,7 +635,7 @@ def build_deps(settings: Settings) -> Deps:
     lock: threading.RLock = threading.RLock()
     cache: dict[str, Any] = {}
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
-    http: httpx.Client = httpx.Client()
+    http_client: httpx.Client = httpx.Client()
 
     def once(key: str, make: Callable[[], Any]) -> Any:
         """Create a value on first use and return the cached one afterwards.
@@ -630,7 +673,7 @@ def build_deps(settings: Settings) -> Deps:
             The providers by account id, and the `<ExceptionName>: <message>` reasons by
             account id for the accounts that could not be built.
         """
-        return build_providers(accounts(), settings, store, http)
+        return build_providers(accounts(), settings, store, http_client)
 
     def provider_for(account_id: str) -> MailProvider:
         """Return the provider of an account.
@@ -647,12 +690,12 @@ def build_deps(settings: Settings) -> Deps:
         for account in accounts():
             if account.id == account_id:
                 try:
-                    return build_provider(account, settings, store, http)
+                    return build_provider(account, settings, store, http_client)
                 except AuthRequired as error:
                     raise HTTPException(503, str(error)) from error
         raise HTTPException(404, f"unknown account {account_id}")
 
-    def ids() -> Any:
+    def load_agent_ids() -> Any:
         """Load the provisioned agent ids.
 
         Returns:
@@ -685,7 +728,7 @@ def build_deps(settings: Settings) -> Deps:
 
             from pigeon.swarm.run import SwarmRunner
 
-            return SwarmRunner(anthropic.Anthropic(), ids(), settings.session_budget_cents)
+            return SwarmRunner(anthropic.Anthropic(), load_agent_ids(), settings.session_budget_cents)
 
         return once("swarm", make)
 
@@ -707,7 +750,7 @@ def build_deps(settings: Settings) -> Deps:
             from pigeon.reply import ReplyAssistant
 
             return ReplyAssistant(
-                anthropic.Anthropic(), ids(), store, settings.session_budget_cents
+                anthropic.Anthropic(), load_agent_ids(), store, settings.session_budget_cents
             )
 
         return once("reply", make)
