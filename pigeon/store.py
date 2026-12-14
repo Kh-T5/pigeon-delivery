@@ -1,6 +1,7 @@
 """SQLite persistence for mails, decisions, runs, approvals and caches."""
 
 import json
+import logging
 import sqlite3
 import threading
 import uuid
@@ -12,14 +13,20 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from pigeon.swarm.schema import Category, Decision, MailItem
+from pigeon.swarm.schema import Category, Decision, MailItem, split_mail_id
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION: int = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mails (
     id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
     date TEXT NOT NULL,
     data TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS mails_account_date ON mails (account_id, date);
 CREATE TABLE IF NOT EXISTS decisions (
     mail_id TEXT PRIMARY KEY,
     run_id TEXT,
@@ -56,7 +63,16 @@ CREATE TABLE IF NOT EXISTS action_log (
     at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sent_cache (addr TEXT PRIMARY KEY, has_sent INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS unsubscribed_senders (addr TEXT PRIMARY KEY, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS unsubscribed_senders (
+    account_id TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (account_id, addr)
+);
+CREATE TABLE IF NOT EXISTS account_sync (
+    account_id TEXT PRIMARY KEY,
+    synced_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat_sessions (mail_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
 """
 
@@ -111,6 +127,7 @@ class Approval(BaseModel):
     """A stored approval request for a destructive action."""
 
     id: int
+    account_id: str
     mail_id: str
     kind: Literal["delete", "unsubscribe"]
     reasons: list[str]
@@ -123,11 +140,27 @@ class ActionRecord(BaseModel):
     """A stored entry of the action log."""
 
     id: int
+    account_id: str
     mail_id: str
     action: str
     status: Literal["ok", "failed", "skipped"]
     detail: str
     at: datetime
+
+
+def _placeholders(values: list[str]) -> str:
+    """Build a comma-separated list of SQL placeholders.
+
+    Args:
+        values: The values the placeholders stand for.
+
+    Returns:
+        One `?` per value, joined by commas.
+    """
+    return ", ".join("?" for _ in values)
+
+
+ACCOUNT_OF_MAIL_ID_SQL = "substr(mail_id, 1, instr(mail_id, ':') - 1)"
 
 
 def _locked(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -168,13 +201,46 @@ class Store:
             path: Location of the SQLite file.
         """
         self._lock = threading.RLock()
+        self._move_legacy_database_aside(path)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(decisions)")}
-        if "applied" not in columns:
-            self.db.execute("ALTER TABLE decisions ADD COLUMN applied INTEGER NOT NULL DEFAULT 0")
+        self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.db.commit()
+
+    @staticmethod
+    def _move_legacy_database_aside(path: Path) -> None:
+        """Rename a pre-multi-account database so a fresh one is created.
+
+        A file is legacy when it has a `mails` table and a `user_version` below
+        `SCHEMA_VERSION`. It is renamed to `<name>.v1-<UTC stamp>.bak` in the same
+        directory and a warning is logged. In-memory databases are never touched.
+
+        Args:
+            path: Location of the SQLite file the store is about to open.
+
+        Returns:
+            None.
+        """
+        if str(path) == ":memory:" or not path.is_file():
+            return
+        connection = sqlite3.connect(str(path))
+        try:
+            has_mails = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mails'"
+                ).fetchone()
+                is not None
+            )
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            connection.close()
+        if not has_mails or version >= SCHEMA_VERSION:
+            return
+        stamp = _now().strftime("%Y%m%dT%H%M%SZ")
+        backup_path = path.with_name(f"{path.name}.v1-{stamp}.bak")
+        path.rename(backup_path)
+        logger.warning("moved pre-multi-account database to %s and created a new one", backup_path)
 
     def snapshot_to(self, path: Path) -> "Store":
         """Copy the whole database into a new SQLite file and open it.
@@ -223,9 +289,10 @@ class Store:
             None.
         """
         self.db.execute(
-            "INSERT INTO mails (id, date, data) VALUES (?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET date=excluded.date, data=excluded.data",
-            (mail.id, _timestamp(mail.date), mail.model_dump_json()),
+            "INSERT INTO mails (id, account_id, date, data) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id, "
+            "date=excluded.date, data=excluded.data",
+            (mail.id, mail.account_id, _timestamp(mail.date), mail.model_dump_json()),
         )
         self.db.commit()
 
@@ -496,6 +563,7 @@ class Store:
         flagged: bool | None = None,
         category: Category | None = None,
         since: datetime | None = None,
+        account_ids: list[str] | None = None,
     ) -> list[tuple[MailItem, Decision | None]]:
         """List mails with their decision, best priority first.
 
@@ -503,6 +571,7 @@ class Store:
             flagged: When set, keep only mails whose today flag equals it.
             category: When set, keep only mails of this category.
             since: When set, keep only mails dated at or after it.
+            account_ids: When non-empty, keep only mails of these accounts.
 
         Returns:
             Pairs of mail and decision (None when undecided).
@@ -521,6 +590,9 @@ class Store:
         if since is not None:
             sql += " AND m.date >= ?"
             parameters.append(_timestamp(since))
+        if account_ids:
+            sql += f" AND m.account_id IN ({_placeholders(account_ids)})"
+            parameters.extend(account_ids)
         sql += " ORDER BY d.priority IS NULL, d.priority DESC, m.date DESC"
         return [
             (
@@ -587,6 +659,7 @@ class Store:
         """
         return Approval(
             id=row["id"],
+            account_id=split_mail_id(row["mail_id"])[0],
             mail_id=row["mail_id"],
             kind=row["kind"],
             reasons=json.loads(row["reasons"]),
@@ -596,16 +669,24 @@ class Store:
         )
 
     @_locked
-    def list_approvals(self, status: str = "pending") -> list[Approval]:
+    def list_approvals(
+        self, status: str = "pending", account_ids: list[str] | None = None
+    ) -> list[Approval]:
         """List approvals with a given status, oldest first.
 
         Args:
             status: The status to filter on.
+            account_ids: When non-empty, keep only approvals of these accounts.
 
         Returns:
             The matching approvals.
         """
-        rows = self.db.execute("SELECT * FROM approvals WHERE status=? ORDER BY id", (status,))
+        sql = "SELECT * FROM approvals WHERE status=?"
+        parameters: list[str] = [status]
+        if account_ids:
+            sql += f" AND {ACCOUNT_OF_MAIL_ID_SQL} IN ({_placeholders(account_ids)})"
+            parameters.extend(account_ids)
+        rows = self.db.execute(sql + " ORDER BY id", parameters)
         return [self._approval(row) for row in rows]
 
     @_locked
@@ -684,19 +765,29 @@ class Store:
         self.db.commit()
 
     @_locked
-    def list_actions(self, limit: int = 100) -> list[ActionRecord]:
+    def list_actions(
+        self, limit: int = 100, account_ids: list[str] | None = None
+    ) -> list[ActionRecord]:
         """List the newest action log entries.
 
         Args:
             limit: Maximum number of entries.
+            account_ids: When non-empty, keep only entries of these accounts.
 
         Returns:
             The entries, newest first.
         """
-        rows = self.db.execute("SELECT * FROM action_log ORDER BY id DESC LIMIT ?", (limit,))
+        sql = "SELECT * FROM action_log"
+        parameters: list[Any] = []
+        if account_ids:
+            sql += f" WHERE {ACCOUNT_OF_MAIL_ID_SQL} IN ({_placeholders(account_ids)})"
+            parameters.extend(account_ids)
+        parameters.append(limit)
+        rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", parameters)
         return [
             ActionRecord(
                 id=row["id"],
+                account_id=split_mail_id(row["mail_id"])[0],
                 mail_id=row["mail_id"],
                 action=row["action"],
                 status=row["status"],
@@ -738,35 +829,71 @@ class Store:
         self.db.commit()
 
     @_locked
-    def was_unsubscribed(self, address: str) -> bool:
-        """Tell whether the user already unsubscribed from a sender.
+    def was_unsubscribed(self, account_id: str, address: str) -> bool:
+        """Tell whether an account already unsubscribed from a sender.
 
         Args:
+            account_id: The account the unsubscribe was made from.
             address: The sender address.
 
         Returns:
-            True when the sender is recorded as unsubscribed.
+            True when the sender is recorded as unsubscribed for that account.
         """
         return (
             self.db.execute(
-                "SELECT 1 FROM unsubscribed_senders WHERE addr=?", (address,)
+                "SELECT 1 FROM unsubscribed_senders WHERE account_id=? AND addr=?",
+                (account_id, address),
             ).fetchone()
             is not None
         )
 
     @_locked
-    def mark_unsubscribed(self, address: str) -> None:
-        """Record that the user unsubscribed from a sender.
+    def mark_unsubscribed(self, account_id: str, address: str) -> None:
+        """Record that an account unsubscribed from a sender.
 
         Args:
+            account_id: The account the unsubscribe was made from.
             address: The sender address.
 
         Returns:
             None.
         """
         self.db.execute(
-            "INSERT OR IGNORE INTO unsubscribed_senders (addr, at) VALUES (?, ?)",
-            (address, _timestamp(_now())),
+            "INSERT OR IGNORE INTO unsubscribed_senders (account_id, addr, at) VALUES (?, ?, ?)",
+            (account_id, address, _timestamp(_now())),
+        )
+        self.db.commit()
+
+    @_locked
+    def get_account_synced_at(self, account_id: str) -> datetime | None:
+        """Return the sync watermark of an account.
+
+        Args:
+            account_id: The account id.
+
+        Returns:
+            The last sync time, or None when the account never synced.
+        """
+        row = self.db.execute(
+            "SELECT synced_at FROM account_sync WHERE account_id=?", (account_id,)
+        ).fetchone()
+        return _parse_timestamp(row["synced_at"]) if row else None
+
+    @_locked
+    def set_account_synced_at(self, account_id: str, at: datetime) -> None:
+        """Store the sync watermark of an account.
+
+        Args:
+            account_id: The account id.
+            at: The sync time.
+
+        Returns:
+            None.
+        """
+        self.db.execute(
+            "INSERT INTO account_sync (account_id, synced_at) VALUES (?, ?) "
+            "ON CONFLICT(account_id) DO UPDATE SET synced_at=excluded.synced_at",
+            (account_id, _timestamp(at)),
         )
         self.db.commit()
 

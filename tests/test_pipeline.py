@@ -104,9 +104,18 @@ class FakeActions:
         self.calls.append(("flag", mail.id))
         return True
 
-    def unsubscribe(self, mail, allow_get=False):
+    def unsubscribe(self, mail: MailItem, allow_get: bool = False) -> bool:
+        """Record an unsubscribe call and mark the sender unsubscribed.
+
+        Args:
+            mail: The mail the call is about.
+            allow_get: Whether a GET fallback is allowed.
+
+        Returns:
+            Always True.
+        """
         self.calls.append(("unsub", mail.id, allow_get))
-        self.store.mark_unsubscribed(mail.from_addr)
+        self.store.mark_unsubscribed(mail.account_id, mail.from_addr)
         return True
 
     def trash(self, mail: MailItem) -> bool:
@@ -249,8 +258,16 @@ def test_rerun_is_idempotent(store):
     assert [c for c in actions.calls[before:] if c[0] != "ensure_labels"] == []
 
 
-def test_auto_with_already_unsubscribed_sender_is_skipped(store):
-    store.mark_unsubscribed("promo@dealzone.example.com")
+def test_auto_with_already_unsubscribed_sender_is_skipped(store: Store) -> None:
+    """A sender already unsubscribed in the mail's account is not unsubscribed again.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    store.mark_unsubscribed("home", "promo@dealzone.example.com")
     actions = FakeActions(store)
     run_pipeline(
         settings=Settings(),
@@ -260,8 +277,11 @@ def test_auto_with_already_unsubscribed_sender_is_skipped(store):
         actions=actions,
         dry_run=False,
     )
-    assert [c[1] for c in actions.calls if c[0] == "unsub"] == ["home:m10"]
-    assert any(a.mail_id == "home:m09" and a.status == "skipped" for a in store.list_actions())
+    assert [call[1] for call in actions.calls if call[0] == "unsub"] == ["home:m10"]
+    assert any(
+        action.mail_id == "home:m09" and action.status == "skipped"
+        for action in store.list_actions()
+    )
 
 
 def test_undecided_mails_get_no_actions(store):
@@ -319,15 +339,22 @@ def test_approve_unsubscribe_allows_get(store):
     assert a.status == "done" and ("unsub", "home:m11", True) in actions.calls
 
 
-def test_approval_on_missing_mail_marks_failed(store):
+def test_approval_on_missing_mail_marks_failed(store: Store) -> None:
+    """An approval fails when its action fails or its mail is missing from the store.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     actions = FakeActions(store, trash_ok=False)
-    for m in load_mails():
-        store.upsert_mail(m)
-    assert (
-        resolve_approval(store, actions, _pending(store, "work:m06", "delete"), True).status == "failed"
-    )
-    aid = _pending(store, "ghost", "delete")
-    assert resolve_approval(store, actions, aid, True).status == "failed"
+    for mail in load_mails():
+        store.upsert_mail(mail)
+    known_approval_id = _pending(store, "work:m06", "delete")
+    assert resolve_approval(store, actions, known_approval_id, True).status == "failed"
+    missing_approval_id = _pending(store, "work:ghost", "delete")
+    assert resolve_approval(store, actions, missing_approval_id, True).status == "failed"
 
 
 def test_reject_marks_rejected(store):

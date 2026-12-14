@@ -440,7 +440,7 @@ def _apply(
 
     action, reasons = evaluate_unsubscribe(mail, decision, settings.ad_threshold)
     if action == UnsubAction.AUTO:
-        if store.was_unsubscribed(mail.from_addr):
+        if store.was_unsubscribed(mail.account_id, mail.from_addr):
             store.log_action(mail.id, "unsubscribe", "skipped", "sender already unsubscribed")
         elif actions:
             if actions.unsubscribe(mail):

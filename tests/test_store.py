@@ -1,10 +1,16 @@
+"""Tests for the SQLite store: mails, decisions, approvals, per-account state and reset."""
+
+import logging
+import sqlite3
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from pigeon.store import Store
+from pigeon.store import SCHEMA_VERSION, Store
 from pigeon.swarm.schema import (
     Category,
     Decision,
@@ -16,7 +22,15 @@ from pigeon.swarm.schema import (
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path: Path) -> Store:
+    """Build a store on a temporary file.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        A fresh store.
+    """
     return Store(tmp_path / "pigeon.db")
 
 
@@ -59,7 +73,23 @@ def make_mail(mail_id: str = "work:m1", date: datetime | None = None, **override
     return MailItem(**base)
 
 
-def make_decision(mail_id="work:m1", priority=10, flag=False, category=Category.work):
+def make_decision(
+    mail_id: str = "work:m1",
+    priority: int = 10,
+    flag: bool = False,
+    category: Category = Category.work,
+) -> Decision:
+    """Build a decision with fixed filler fields.
+
+    Args:
+        mail_id: The mail the decision is about.
+        priority: Priority score.
+        flag: Whether the mail is flagged for today.
+        category: Mail category.
+
+    Returns:
+        The decision.
+    """
     return Decision(
         mail_id=mail_id,
         category=category,
@@ -75,103 +105,163 @@ def make_decision(mail_id="work:m1", priority=10, flag=False, category=Category.
     )
 
 
-def test_mail_roundtrip(store):
-    m = make_mail()
+def test_mail_roundtrip(store: Store) -> None:
+    """A stored mail is read back unchanged and unknown ids give None.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    mail = make_mail()
     assert not store.has_any_mail()
-    store.upsert_mail(m)
+    store.upsert_mail(mail)
     assert store.has_any_mail()
-    assert store.get_mail("work:m1") == m
+    assert store.get_mail("work:m1") == mail
     assert store.get_mail("nope") is None
 
 
-def test_decision_and_is_decided(store):
+def test_decision_and_is_decided(store: Store) -> None:
+    """A decision can be saved, read and dropped.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     store.upsert_mail(make_mail())
     run = store.start_run(dry_run=False)
     assert not store.is_decided("work:m1")
-    d = make_decision()
-    store.save_decision(run, d)
+    decision = make_decision()
+    store.save_decision(run, decision)
     assert store.is_decided("work:m1")
-    assert store.get_decision("work:m1") == d
+    assert store.get_decision("work:m1") == decision
     store.mark_undecided(run, "work:m1")
     assert not store.is_decided("work:m1")
     assert store.get_decision("work:m1") is None
 
 
-def test_list_mails_filters_flagged_and_sorts_by_priority(store):
+def test_list_mails_filters_flagged_and_sorts_by_priority(store: Store) -> None:
+    """Mails sort by priority and filter on flag, category and date.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     run = store.start_run(dry_run=False)
     old = datetime(2026, 11, 1, tzinfo=UTC)
     store.upsert_mail(make_mail("work:a", date=old))
     store.upsert_mail(make_mail("work:b"))
     store.upsert_mail(make_mail("work:c"))
-    store.upsert_mail(make_mail("work:u"))  # undecided
+    store.upsert_mail(make_mail("work:u"))
     store.save_decision(run, make_decision("work:a", 20, flag=False))
     store.save_decision(run, make_decision("work:b", 90, flag=True))
     store.save_decision(run, make_decision("work:c", 60, flag=True, category=Category.ad))
-    allm = store.list_mails()
-    assert [m.id for m, _ in allm][:3] == ["work:b", "work:c", "work:a"]
-    assert allm[-1][0].id == "work:u" and allm[-1][1] is None
-    assert [m.id for m, _ in store.list_mails(flagged=True)] == ["work:b", "work:c"]
-    assert [m.id for m, _ in store.list_mails(flagged=False)] == ["work:a"]
-    assert [m.id for m, _ in store.list_mails(category=Category.ad)] == ["work:c"]
+    everything = store.list_mails()
+    assert [mail.id for mail, _ in everything][:3] == ["work:b", "work:c", "work:a"]
+    assert everything[-1][0].id == "work:u" and everything[-1][1] is None
+    assert [mail.id for mail, _ in store.list_mails(flagged=True)] == ["work:b", "work:c"]
+    assert [mail.id for mail, _ in store.list_mails(flagged=False)] == ["work:a"]
+    assert [mail.id for mail, _ in store.list_mails(category=Category.ad)] == ["work:c"]
     since = datetime(2026, 11, 15, tzinfo=UTC)
-    assert {m.id for m, _ in store.list_mails(since=since)} == {"work:b", "work:c", "work:u"}
+    assert {mail.id for mail, _ in store.list_mails(since=since)} == {"work:b", "work:c", "work:u"}
 
 
-def test_add_approval_dedupes_pending(store):
-    a1 = store.add_approval("work:m1", "delete", ["spam"])
-    a2 = store.add_approval("work:m1", "delete", ["again"])
-    assert a1 == a2
-    assert store.add_approval("work:m1", "unsubscribe", ["x"]) != a1
-    pend = store.list_approvals()
-    assert len(pend) == 2
-    ap = store.get_approval(a1)
-    assert ap.reasons == ["spam"] and ap.status == "pending" and ap.resolved_at is None
-    store.resolve_approval(a1, "approved")
-    ap = store.get_approval(a1)
-    assert ap.status == "approved" and ap.resolved_at is not None
+def test_add_approval_dedupes_pending(store: Store) -> None:
+    """One approval exists per mail and kind, whatever its status.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    first = store.add_approval("work:m1", "delete", ["spam"])
+    second = store.add_approval("work:m1", "delete", ["again"])
+    assert first == second
+    assert store.add_approval("work:m1", "unsubscribe", ["x"]) != first
+    assert len(store.list_approvals()) == 2
+    approval = store.get_approval(first)
+    assert approval.reasons == ["spam"]
+    assert approval.status == "pending"
+    assert approval.resolved_at is None
+    store.resolve_approval(first, "approved")
+    approval = store.get_approval(first)
+    assert approval.status == "approved" and approval.resolved_at is not None
     assert len(store.list_approvals()) == 1
-    # dedupe spans all statuses: a resolved approval is never recreated
-    assert store.ensure_approval("work:m1", "delete", ["new"]) == (a1, False)
+    assert store.ensure_approval("work:m1", "delete", ["new"]) == (first, False)
     assert len(store.list_approvals()) == 1
     assert store.get_approval(999) is None
 
 
-def test_actions_log(store):
+def test_actions_log(store: Store) -> None:
+    """Actions are listed newest first and honour the limit.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     store.log_action("work:m1", "trash", "ok", "done")
     store.log_action("work:m2", "label", "failed")
-    acts = store.list_actions()
-    assert [a.mail_id for a in acts] == ["work:m2", "work:m1"]
-    assert acts[1].detail == "done" and acts[1].status == "ok"
+    actions = store.list_actions()
+    assert [action.mail_id for action in actions] == ["work:m2", "work:m1"]
+    assert actions[1].detail == "done" and actions[1].status == "ok"
     assert len(store.list_actions(limit=1)) == 1
 
 
-def test_sent_cache_and_unsubscribed(store):
+def test_sent_cache_is_global_by_address(store: Store) -> None:
+    """The sent cache stores and overwrites one answer per address.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     assert store.get_sent_cache("a@x.com") is None
     store.set_sent_cache("a@x.com", False)
     assert store.get_sent_cache("a@x.com") is False
     store.set_sent_cache("a@x.com", True)
     assert store.get_sent_cache("a@x.com") is True
-    assert not store.was_unsubscribed("a@x.com")
-    store.mark_unsubscribed("a@x.com")
-    store.mark_unsubscribed("a@x.com")
-    assert store.was_unsubscribed("a@x.com")
 
 
-def test_chat_session(store):
+def test_chat_session(store: Store) -> None:
+    """A chat session is stored and replaced.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     assert store.get_chat_session("work:m1") is None
     store.set_chat_session("work:m1", "s1")
     store.set_chat_session("work:m1", "s2")
     assert store.get_chat_session("work:m1") == "s2"
 
 
-def test_run_lifecycle_latest_run(store):
+def test_run_lifecycle_latest_run(store: Store) -> None:
+    """A run goes from running to finished with timestamps.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
     assert store.latest_run() is None
-    r1 = store.start_run(dry_run=True)
-    r2 = store.start_run(dry_run=False)
-    assert r1 != r2
+    first = store.start_run(dry_run=True)
+    second = store.start_run(dry_run=False)
+    assert first != second
     latest = store.latest_run()
-    assert latest.id == r2 and latest.finished_at is None and latest.status == "running"
-    store.finish_run(r2, "done", "digest text")
+    assert latest.id == second and latest.finished_at is None and latest.status == "running"
+    store.finish_run(second, "done", "digest text")
     latest = store.latest_run()
     assert latest.status == "done" and latest.digest == "digest text"
     assert latest.finished_at is not None and latest.dry_run is False
@@ -179,29 +269,245 @@ def test_run_lifecycle_latest_run(store):
     assert latest.finished_at - latest.started_at < timedelta(minutes=1)
 
 
-def test_applied_flag_and_has_live_run(tmp_path):
+def test_applied_flag_and_has_live_run(tmp_path: Path) -> None:
+    """Decisions track their applied flag and only finished live runs count.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
     store = Store(tmp_path / "s.db")
     store.upsert_mail(make_mail("work:m1"))
     store.save_decision("r", make_decision("work:m1"))
-    assert [d.mail_id for _, d in store.list_unapplied_decisions()] == ["work:m1"]
+    assert [decision.mail_id for _, decision in store.list_unapplied_decisions()] == ["work:m1"]
     store.mark_applied("work:m1")
     assert store.list_unapplied_decisions() == []
     assert not store.has_live_run()
     store.finish_run(store.start_run(dry_run=True), "ok", "")
     assert not store.has_live_run()
-    store.start_run(dry_run=False)  # unfinished does not count
+    store.start_run(dry_run=False)
     assert not store.has_live_run()
     store.finish_run(store.start_run(dry_run=False), "ok", "")
     assert store.has_live_run()
 
 
-def test_store_concurrent_add_approval_dedupes(store):
-    from concurrent.futures import ThreadPoolExecutor
+def test_store_concurrent_add_approval_dedupes(store: Store) -> None:
+    """Concurrent adds of the same approval yield one row.
 
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    add: Callable[[int], int] = lambda _: store.add_approval("work:m1", "delete", ["r"])
     with ThreadPoolExecutor(max_workers=16) as pool:
-        ids = list(pool.map(lambda _: store.add_approval("work:m1", "delete", ["r"]), range(64)))
+        ids = list(pool.map(add, range(64)))
     assert len(set(ids)) == 1
     assert len(store.list_approvals()) == 1
+
+
+def read_user_version(path: Path) -> int:
+    """Read the SQLite `user_version` of a database file.
+
+    Args:
+        path: The database file.
+
+    Returns:
+        The schema version stored in the file header.
+    """
+    connection = sqlite3.connect(str(path))
+    try:
+        return connection.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        connection.close()
+
+
+def test_fresh_store_has_schema_version_2(tmp_path: Path) -> None:
+    """A new database is stamped with the current schema version.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    path = tmp_path / "pigeon.db"
+    Store(path).close()
+    assert SCHEMA_VERSION == 2
+    assert read_user_version(path) == 2
+    assert not list(tmp_path.glob("*.bak"))
+
+
+def test_v1_database_is_moved_aside(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A pre-multi-account database is renamed and replaced by an empty v2 one.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        caplog: Pytest log capture.
+
+    Returns:
+        None.
+    """
+    path = tmp_path / "pigeon.db"
+    legacy = sqlite3.connect(str(path))
+    legacy.execute("CREATE TABLE mails (id TEXT PRIMARY KEY, date TEXT NOT NULL, data TEXT)")
+    legacy.execute("INSERT INTO mails VALUES ('m1', '2026-01-01', '{}')")
+    legacy.commit()
+    legacy.close()
+    with caplog.at_level(logging.WARNING):
+        store = Store(path)
+    assert list(tmp_path.glob("pigeon.db.v1-*.bak"))
+    assert not store.has_any_mail()
+    assert read_user_version(path) == 2
+    assert "pre-multi-account" in caplog.text
+    store.close()
+
+
+def test_v2_database_is_reopened_in_place(tmp_path: Path) -> None:
+    """A current database keeps its data and is not renamed.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    path = tmp_path / "pigeon.db"
+    first = Store(path)
+    first.upsert_mail(make_mail("work:m1"))
+    first.close()
+    second = Store(path)
+    assert second.has_any_mail()
+    assert not list(tmp_path.glob("*.bak"))
+    second.close()
+
+
+def test_memory_store_is_never_renamed() -> None:
+    """An in-memory store opens without touching the filesystem.
+
+    Returns:
+        None.
+    """
+    store = Store(Path(":memory:"))
+    store.upsert_mail(make_mail("work:m1"))
+    assert store.has_any_mail()
+    store.close()
+
+
+def test_list_mails_filters_by_account_ids(store: Store) -> None:
+    """Mails filter on account ids, and None or empty means all accounts.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    store.upsert_mail(make_mail("work:a"))
+    store.upsert_mail(make_mail("home:b"))
+    assert [mail.id for mail, _ in store.list_mails(account_ids=["home"])] == ["home:b"]
+    assert {mail.id for mail, _ in store.list_mails(account_ids=["home", "work"])} == {
+        "work:a",
+        "home:b",
+    }
+    assert len(store.list_mails(account_ids=None)) == 2
+    assert len(store.list_mails(account_ids=[])) == 2
+
+
+def test_unsubscribed_is_per_account(store: Store) -> None:
+    """An unsubscribe recorded for one account does not apply to another.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    assert not store.was_unsubscribed("work", "a@x.com")
+    store.mark_unsubscribed("work", "a@x.com")
+    store.mark_unsubscribed("work", "a@x.com")
+    assert store.was_unsubscribed("work", "a@x.com")
+    assert not store.was_unsubscribed("home", "a@x.com")
+
+
+def test_account_synced_at_round_trip(store: Store) -> None:
+    """The sync watermark is per account and can be replaced.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    assert store.get_account_synced_at("work") is None
+    moment = datetime(2026, 12, 1, 8, tzinfo=UTC)
+    store.set_account_synced_at("work", moment)
+    assert store.get_account_synced_at("work") == moment
+    assert store.get_account_synced_at("home") is None
+    later = moment + timedelta(hours=1)
+    store.set_account_synced_at("work", later)
+    assert store.get_account_synced_at("work") == later
+
+
+def test_approval_and_action_expose_account_id(store: Store) -> None:
+    """Approvals and actions derive their account id from the mail id.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    approval_id = store.add_approval("home:m1", "delete", ["spam"])
+    store.log_action("home:m1", "trash", "ok")
+    assert store.get_approval(approval_id).account_id == "home"
+    assert store.list_approvals()[0].account_id == "home"
+    assert store.list_actions()[0].account_id == "home"
+
+
+def test_list_approvals_and_actions_filter_by_account(store: Store) -> None:
+    """Approvals and actions filter on the account prefix of the mail id.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    store.add_approval("work:m1", "delete", ["r"])
+    store.add_approval("home:m2", "delete", ["r"])
+    store.log_action("work:m1", "trash", "ok")
+    store.log_action("home:m2", "trash", "ok")
+    assert [approval.mail_id for approval in store.list_approvals(account_ids=["home"])] == [
+        "home:m2"
+    ]
+    assert len(store.list_approvals(account_ids=["home", "work"])) == 2
+    assert len(store.list_approvals(account_ids=None)) == 2
+    assert [action.mail_id for action in store.list_actions(account_ids=["work"])] == ["work:m1"]
+    assert len(store.list_actions(limit=1, account_ids=["work", "home"])) == 1
+    assert len(store.list_actions(account_ids=[])) == 2
+
+
+def test_snapshot_keeps_schema_version(tmp_path: Path) -> None:
+    """A snapshot is a v2 database and is not moved aside when opened.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    source = Store(tmp_path / "source.db")
+    source.upsert_mail(make_mail("work:m1"))
+    snapshot_path = tmp_path / "snap.db"
+    snapshot = source.snapshot_to(snapshot_path)
+    snapshot.close()
+    source.close()
+    assert read_user_version(snapshot_path) == 2
+    assert not list(tmp_path.glob("*.bak"))
 
 
 def test_snapshot_copies_data_and_isolates_writes(tmp_path: Path) -> None:

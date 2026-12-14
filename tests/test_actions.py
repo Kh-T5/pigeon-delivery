@@ -117,29 +117,45 @@ def test_label_category(store):
     assert svc.named("messages.modify")[0]["body"]["addLabelIds"] == ["id-Pigeon/Ad"]
 
 
-def test_unsubscribe_one_click_posts_and_archives(store):
-    seen = []
+def test_unsubscribe_one_click_posts_and_archives(store: Store) -> None:
+    """A one-click unsubscribe POSTs, archives the mail and records the sender.
 
-    def handler(req):
-        seen.append(req)
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Record the request and answer 204.
+
+        Args:
+            request: The outgoing request.
+
+        Returns:
+            An empty 204 response.
+        """
+        seen.append(request)
         return httpx.Response(204)
 
-    svc = FakeGmail()
-    a = make_actions(store, svc, handler)
+    gmail = FakeGmail()
+    actions = make_actions(store, gmail, handler)
     mail = make_mail()
-    assert a.unsubscribe(mail) is True
+    assert actions.unsubscribe(mail) is True
     assert seen[0].method == "POST" and str(seen[0].url) == "https://x/u"
     assert parse_qs(seen[0].content.decode()) == {"List-Unsubscribe": ["One-Click"]}
-    body = svc.named("messages.modify")[0]["body"]
+    body = gmail.named("messages.modify")[0]["body"]
     assert body["removeLabelIds"] == ["INBOX"]
     assert body["addLabelIds"] == ["id-Pigeon/Unsubscribed"]
-    assert store.was_unsubscribed("ann@example.com")
-    rec = store.list_actions()
-    assert [(r.action, r.status) for r in reversed(rec)] == [
+    assert store.was_unsubscribed("work", "ann@example.com")
+    records = store.list_actions()
+    assert [(record.action, record.status) for record in reversed(records)] == [
         ("unsubscribe", "ok"),
         ("archive", "ok"),
     ]
-    assert rec[1].detail == "one-click"
+    assert records[1].detail == "one-click"
 
 
 def test_unsubscribe_mailto_sends_message(store):
@@ -166,15 +182,23 @@ def test_unsubscribe_mail_uses_fixed_subject(store):
     assert msg.get_payload().strip() == ""
 
 
-def test_unsubscribe_failure_does_not_archive(store):
-    svc = FakeGmail()
-    a = make_actions(store, svc, lambda r: httpx.Response(500))
-    assert a.unsubscribe(make_mail()) is False
-    assert svc.named("messages.modify") == []
-    assert not store.was_unsubscribed("ann@example.com")
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("unsubscribe", "failed")
-    assert "500" in rec.detail
+def test_unsubscribe_failure_does_not_archive(store: Store) -> None:
+    """A failed unsubscribe neither archives the mail nor records the sender.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    gmail = FakeGmail()
+    actions = make_actions(store, gmail, lambda request: httpx.Response(500))
+    assert actions.unsubscribe(make_mail()) is False
+    assert gmail.named("messages.modify") == []
+    assert not store.was_unsubscribed("work", "ann@example.com")
+    record = last_action(store)
+    assert (record.action, record.status) == ("unsubscribe", "failed")
+    assert "500" in record.detail
 
 
 def test_unsubscribe_network_error_logged(store):
@@ -188,13 +212,21 @@ def test_unsubscribe_network_error_logged(store):
     assert svc.named("messages.modify") == []
 
 
-def test_unsubscribe_ok_but_archive_fails(store):
-    svc = FakeGmail(fail={"messages.modify": 500})
-    a = make_actions(store, svc)
-    assert a.unsubscribe(make_mail()) is True
-    assert store.was_unsubscribed("ann@example.com")
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("archive", "failed")
+def test_unsubscribe_ok_but_archive_fails(store: Store) -> None:
+    """The sender stays recorded as unsubscribed when only the archive step fails.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    gmail = FakeGmail(fail={"messages.modify": 500})
+    actions = make_actions(store, gmail)
+    assert actions.unsubscribe(make_mail()) is True
+    assert store.was_unsubscribed("work", "ann@example.com")
+    record = last_action(store)
+    assert (record.action, record.status) == ("archive", "failed")
 
 
 def test_unsubscribe_get_only_requires_allow_get(store):
@@ -283,16 +315,25 @@ def test_create_draft_no_double_re_and_failure(store):
         "mailto:not-an-address",
     ],
 )
-def test_unsubscribe_mailto_header_injection_rejected(store, mailto):
-    svc = FakeGmail()
-    a = make_actions(store, svc)
+def test_unsubscribe_mailto_header_injection_rejected(store: Store, mailto: str) -> None:
+    """A malformed or injected mailto address is rejected and nothing is sent.
+
+    Args:
+        store: The store fixture.
+        mailto: The hostile or invalid mailto value.
+
+    Returns:
+        None.
+    """
+    gmail = FakeGmail()
+    actions = make_actions(store, gmail)
     mail = make_mail(list_unsubscribe=UnsubscribeInfo(mailto=mailto))
-    assert a.unsubscribe(mail) is False
-    assert svc.named("messages.send") == []
-    assert svc.named("messages.modify") == []
-    assert not store.was_unsubscribed("ann@example.com")
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("unsubscribe", "failed") and rec.detail
+    assert actions.unsubscribe(mail) is False
+    assert gmail.named("messages.send") == []
+    assert gmail.named("messages.modify") == []
+    assert not store.was_unsubscribed("work", "ann@example.com")
+    record = last_action(store)
+    assert (record.action, record.status) == ("unsubscribe", "failed") and record.detail
 
 
 class _OverlapReq:

@@ -161,7 +161,7 @@ class GmailActions:
             self._fail(mail.id, "unsubscribe", e)
             return False
 
-        self.store.mark_unsubscribed(mail.from_addr)
+        self.store.mark_unsubscribed(mail.account_id, mail.from_addr)
         self.store.log_action(mail.id, "unsubscribe", "ok", method)
         # Archive only after a successful unsubscribe; an archive failure does not undo it.
         try:

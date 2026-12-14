@@ -164,12 +164,20 @@ def test_digest_flagged_limited_to_window(client, store):
     run = store.start_run(False)
     store.save_decision(run, make_decision("work:old", "work", 99, True))
     store.finish_run(run, "ok", "d")
-    assert [m["id"] for m in client.get("/digest/today").json()["flagged"]] == ["work:m2", "work:m1"]
+    assert [m["id"] for m in client.get("/digest/today").json()["flagged"]] == [
+        "work:m2",
+        "work:m1",
+    ]
 
 
 def test_mails_filter_flagged(client, store):
     seed(store)
-    assert {m["id"] for m in client.get("/mails").json()} == {"work:m1", "work:m2", "work:m3", "work:m4"}
+    assert {m["id"] for m in client.get("/mails").json()} == {
+        "work:m1",
+        "work:m2",
+        "work:m3",
+        "work:m4",
+    }
     assert [m["id"] for m in client.get("/mails?flagged=true").json()] == ["work:m2", "work:m1"]
     assert [m["id"] for m in client.get("/mails?category=newsletter").json()] == ["work:m3"]
     undecided = next(m for m in client.get("/mails").json() if m["id"] == "work:m4")
@@ -242,12 +250,21 @@ def test_batch_approvals_partial_failure(client, store, actions):
     assert actions.trashed == ["work:m1", "work:m3"]
 
 
-def test_actions_limit(client, store):
-    for i in range(5):
-        store.log_action("work:m1", f"a{i}", "ok", "d")
+def test_actions_limit(client: TestClient, store: Store) -> None:
+    """The actions route honours its limit and exposes the account id.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    for index in range(5):
+        store.log_action("work:m1", f"a{index}", "ok", "d")
     rows = client.get("/actions?limit=2").json()
-    assert [r["action"] for r in rows] == ["a4", "a3"]
-    assert set(rows[0]) == {"id", "mail_id", "action", "status", "detail", "at"}
+    assert [row["action"] for row in rows] == ["a4", "a3"]
+    assert set(rows[0]) == {"id", "account_id", "mail_id", "action", "status", "detail", "at"}
 
 
 def test_post_runs_dry_run(store, monkeypatch, tmp_path):
