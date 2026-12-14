@@ -72,18 +72,33 @@ The design is recorded in `docs/superpowers/plans/2026-12-12-multi-account.md`
      that address. This makes the unsubscribe gate stricter, not looser.
    - Unsubscribed senders are tracked **per account**, since each address is subscribed
      separately.
-7. **Providers are built fresh per run or request.** They are not cached for the server's
-   lifetime. Per-run memos (such as "never sent to") therefore never outlive one run, and a
-   credential change takes effect on the next run without a restart. Each provider is closed
-   after its run or request, which respects IMAP session limits. This deviates from the
-   plan's "one provider per account id, cached" design. The cost is re-authenticating once
-   per run, which is cheap next to a triage run.
-8. **One merged run, one failure never blocks the others.** A single run fetches every
-   account in parallel, sends all mail through the same swarm batches, and tags each mail
-   with its `account_id`. If one account fails (expired token, failed IMAP login, network),
-   the run is `partial`, `RunSummary.accounts` names the account and its reason, and that
-   account's watermark does not advance. Each account keeps its own fetch watermark, so an
-   account added later gets the 30-day backfill without resetting the others.
+   - The Sent lookup is fail-safe. Accounts whose fetch failed in the run are skipped, and
+     a provider is not asked again after its first error in the run. A skipped or failed
+     account counts as "has sent", so the unsubscribe gate does not fire. This deviates from
+     the plan, which would ask every account. Reason: one attempt per sender against a down
+     IMAP account would repeat the login until the server locks the account (iCloud does
+     this). IMAP and SMTP connections also use a connect timeout, so a hung server cannot
+     stall a run.
+7. **Providers are built fresh per run or request.** This deviates from the plan's "one
+   provider per account id, cached" design. `build_deps` builds new providers on every
+   `providers()` and `provider_for()` call and does not cache them. Reasons: per-run memos
+   (such as "never sent to") never outlive one run, a credential change or a remove and
+   re-add under the same account id takes effect at once, and no stale connection survives
+   a restart. Each provider is closed with `MailProvider.close()` (through
+   `close_providers` in `pigeon/providers/factory.py`) after its run, approval or draft,
+   which respects IMAP session limits. The cost is re-authenticating once per run, which is
+   cheap next to a triage run.
+8. **One merged run, one failure never blocks the others.** A single run builds its
+   provider set once and passes the same set to fetch and to apply. `Deps.fetch` has the
+   type `Callable[[ProviderSet, dict[str, str]], FetchResult]`, taking the providers and the
+   unavailable-account errors, instead of the plan's `Callable[[], FetchResult]`. Reason:
+   each IMAP account then opens one session per run, not one for fetch and another for
+   apply. A single run fetches every account in parallel, sends all mail through the same
+   swarm batches, and tags each mail with its `account_id`. If one account fails (expired
+   token, failed IMAP login, network), the run is `partial`, `RunSummary.accounts` names the
+   account and its reason, and that account's watermark does not advance. Each account keeps
+   its own fetch watermark, so an account added later gets the 30-day backfill without
+   resetting the others.
 
 ## Alternatives considered
 
@@ -112,8 +127,16 @@ The design is recorded in `docs/superpowers/plans/2026-12-12-multi-account.md`
 - **ADR 0001 quota impact.** "Has the user sent to this sender" checks every Gmail account
   that has no positive answer yet. For a sender nobody has written to, that is one Sent
   search per Gmail account, so Gmail Sent-search quota grows by the number of Gmail
-  accounts. Mitigations: the lookup stays memoized per run, and positive answers persist in
-  the `sent_cache` table. ADR 0001's retry and memo rules still apply to every provider call.
+  accounts. Mitigations: the lookup stays memoized per run, positive answers persist in
+  the `sent_cache` table, accounts whose fetch failed are skipped, and a provider that
+  errored once is not asked again in that run. ADR 0001's retry and memo rules still apply
+  to every provider call.
+- A down or unreachable account is treated as having sent to every sender in that run. The
+  unsubscribe gate therefore stays closed for it, which can hold back an unsubscribe proposal
+  until the account recovers. This is the fail-safe trade-off chosen over an extra login per
+  sender.
+- IMAP and SMTP connections use a connect timeout. A slow or hung server fails the account
+  for that run instead of blocking the whole run.
 - Fetches for different accounts run concurrently, so each account's retry sleeps (ADR 0001)
   are independent. Per-user Gmail quota is still shared per OAuth client, so heavy backfills
   on several Gmail accounts may slow each other down.
