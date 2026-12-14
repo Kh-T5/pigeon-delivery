@@ -132,3 +132,18 @@ def test_mail_item_rejects_bad_account_id() -> None:
     """
     with pytest.raises(ValidationError):
         MailItem(**_mail_fields(id="Work!:x", account_id="Work!"))
+
+
+def test_signals_without_unchecked_accounts_field_loads_empty() -> None:
+    """Stored signals that predate `sent_unchecked_accounts` load with an empty list.
+
+    Returns:
+        None.
+    """
+    stored: str = (
+        '{"user_in_to": true, "thread_started_by_user": false, '
+        '"has_list_unsubscribe": false, "one_click": false}'
+    )
+    signals: Signals = Signals.model_validate_json(stored)
+    assert signals.sent_unchecked_accounts == []
+    assert signals.user_has_sent_to_sender is False

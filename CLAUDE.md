@@ -34,7 +34,7 @@ skills/  ── uploaded as agent skills by `pigeon provision`
 - The code is complete and hardened by a final-review pass (fixes F1–F17). The first live run against a real mailbox has **not** happened yet.
 - Multi-account (`feat/multi-account`): the backend manages any number of mail accounts. Providers are Gmail and generic IMAP/SMTP (iCloud with an app-specific password, or any IMAP host). One run fetches every account in parallel and sends all mail through the same swarm batches; one failing account makes the run `partial`. Accounts are managed with `pigeon accounts add|list|auth|remove`, which replaces `pigeon auth`. The multi-account code has **not** run against a live mailbox either.
 - Database: a pre-multi-account `pigeon.db` (SQLite `user_version` below 2) is reset on first use. It is renamed to `pigeon.db.v1-<UTC stamp>.bak` and a fresh v2 database is created.
-- Backend: 347 tests pass, ruff is clean. The app builds with full Xcode only.
+- Backend: 360 tests pass, ruff is clean. The app builds with full Xcode only.
 - Known gaps: the app and the backend disagree on some routes (see `app/CLAUDE.md`). The app's default autonomy policy can auto-trash on launch against a live server.
 - Most Python files were written before the coding rules. They are brought into compliance progressively (see below).
 

@@ -3,7 +3,7 @@
 from enum import StrEnum
 from urllib.parse import unquote, urlsplit
 
-from pigeon.swarm.schema import Category, Decision, MailItem
+from pigeon.swarm.schema import Category, Decision, MailItem, UnsubscribeInfo
 
 CANDIDATE_CONFIDENCE = 0.5
 
@@ -33,15 +33,27 @@ class UnsubAction(StrEnum):
 def evaluate_unsubscribe(
     mail: MailItem, decision: Decision, threshold: float
 ) -> tuple[UnsubAction, list[str]]:
-    """Return the action plus one reason per failed check (empty for AUTO)."""
-    is_candidate = (
+    """Decide whether to unsubscribe from a mail automatically, ask for approval, or do nothing.
+
+    Only ad candidates are considered. Every failed check adds one reason, including one per
+    account whose Sent mail could not be checked.
+
+    Args:
+        mail: The mail with its unsubscribe info and signals.
+        decision: The swarm decision with the ad confidences.
+        threshold: Minimum triage and verifier ad confidence for an automatic unsubscribe.
+
+    Returns:
+        The action plus one reason per failed check (empty for AUTO).
+    """
+    is_candidate: bool = (
         decision.category == Category.ad
         or decision.triage_ad_confidence >= CANDIDATE_CONFIDENCE
     )
     if not is_candidate:
         return UnsubAction.NONE, []
 
-    info = mail.list_unsubscribe
+    info: UnsubscribeInfo | None = mail.list_unsubscribe
     if info is None:
         return UnsubAction.NONE, ["no List-Unsubscribe header"]
 
@@ -52,11 +64,13 @@ def evaluate_unsubscribe(
         reasons.append("mailto domain differs from sender")
     if mail.signals.user_has_sent_to_sender:
         reasons.append("user has written to this sender")
+    for account_id in mail.signals.sent_unchecked_accounts:
+        reasons.append(f"sent mail of account {account_id} could not be checked")
     if decision.triage_ad_confidence < threshold:
         reasons.append(
             f"triage confidence {decision.triage_ad_confidence:.2f} < {threshold:g}"
         )
-    verifier = decision.verifier_ad_confidence
+    verifier: float | None = decision.verifier_ad_confidence
     if verifier is None:
         reasons.append("verifier confidence missing")
     elif verifier < threshold:

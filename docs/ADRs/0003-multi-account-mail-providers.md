@@ -3,13 +3,14 @@ id: "0003"
 title: Triage several mail accounts through a provider abstraction
 status: accepted
 date: 2026-12-14
-amended: []
+amended: [2026-12-14]
 topics: [accounts, providers, imap, gmail, smtp, keychain, secrets, store, schema, migration, unsubscribe, quota, api]
 paths:
   - pigeon/accounts/**
   - pigeon/providers/**
   - pigeon/store.py
   - pigeon/pipeline.py
+  - pigeon/policy.py
   - pigeon/api.py
   - pigeon/cli.py
   - pigeon/swarm/schema.py
@@ -159,3 +160,33 @@ The design is recorded in `docs/superpowers/plans/2026-12-12-multi-account.md`
 - ADR 0002, `docs/ADRs/0002-stop-runs-on-account-errors.md` (run progress and account errors).
 - `docs/api-contract.md` (HTTP contract for the new routes and fields).
 - PR #12 (`feat/multi-account`).
+
+## Amend 2026-12-14
+
+**What changed.** Decision 6 and the matching Consequences bullet said that a down or skipped
+account counts as "has sent", so the unsubscribe gate stays closed and can hold back a
+proposal until the account recovers. The code did this by setting `user_has_sent_to_sender`
+to true on every mail when any account's Sent folder could not be checked. That value was
+persisted. Every ad candidate then got the false approval reason "user has written to this
+sender". The claim that the gate could hold back a proposal was also wrong: decided mails
+are never checked again. Those two statements are superseded by this section.
+
+**New decision.** `Signals.sent_unchecked_accounts: list[str]` lists the accounts whose Sent
+mail could not be checked: a failed or unavailable fetch, or a sent lookup that raised.
+`user_has_sent_to_sender` is true only when a checked account reports a real sent mail to the
+sender. `policy.evaluate_unsubscribe` adds one reason per unchecked account, "sent mail of
+account <id> could not be checked". It never returns AUTO while the list is non-empty. The
+gate only became stricter and more truthful.
+
+**Not re-evaluated.** A mail is not checked again on a later run. Its approval stays pending,
+and the user decides with a truthful reason. Two options were rejected. Re-checking the sender
+on later runs needs more state and more logic. Holding the proposal back until the account
+recovers would leave mails waiting indefinitely.
+
+**Smaller changes in the same PR.**
+
+- `pigeon accounts auth <id>` for Gmail refuses a token for a different address than the
+  registered one. The OAuth result is written to a `.pending` file and moved into place only
+  when the address matches.
+- The action_log row "account <id> not available" is written once per mail, not on every run.
+  Decisions stay unapplied until the account returns.

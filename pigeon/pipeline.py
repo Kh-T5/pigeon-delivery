@@ -1,4 +1,4 @@
-"""One daily run: fetch -> swarm -> policy gate -> Gmail actions / approvals -> store."""
+"""One daily run: fetch, swarm, policy gate, provider actions on all accounts, approvals, store."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 from pigeon.config import Settings
 from pigeon.policy import UnsubAction, evaluate_unsubscribe
 from pigeon.providers.base import MailProvider, ProviderSet
-from pigeon.store import Approval, Store
+from pigeon.store import ActionRecord, Approval, Store
 from pigeon.swarm.run import BatchRunner, ParsedBatch, SwarmAccountError
 from pigeon.swarm.schema import Decision, MailItem
 
@@ -204,13 +204,15 @@ def fill_sent_signals(
     providers: ProviderSet,
     unchecked_accounts: Collection[str] = (),
 ) -> None:
-    """Set `user_has_sent_to_sender` on each mail when any account sent to its sender.
+    """Fill the sent-to signals of each mail from the Sent mail of every account.
 
-    Each distinct sender is looked up once, stopping at the first provider that says yes. The
-    signal is fail-safe: an account that could not be checked counts as yes, which only makes
-    the unsubscribe gate stricter. When `unchecked_accounts` is not empty, every mail gets
-    the signal without asking any provider. A provider that raises is logged once and is not
-    asked again during this call; it counts as yes for every remaining sender.
+    Each distinct sender is looked up once, stopping at the first checked account that says
+    yes. Then `user_has_sent_to_sender` is True and `sent_unchecked_accounts` is empty. When no
+    account says yes, `user_has_sent_to_sender` stays False and `sent_unchecked_accounts` lists
+    the sorted ids of the accounts that could not be checked, so the unsubscribe gate can
+    refuse to act on its own. Accounts in `unchecked_accounts` are never asked. A provider that
+    raises is logged once and is not asked again during this call; it counts as unchecked for
+    every remaining sender.
 
     Args:
         mails: Fetched mails, updated in place.
@@ -221,40 +223,50 @@ def fill_sent_signals(
     Returns:
         None.
     """
-    verdicts: dict[str, bool] = {}
+    verdicts: dict[str, tuple[bool, list[str]]] = {}
     failed_accounts: set[str] = set()
     for mail in mails:
         if mail.from_addr not in verdicts:
-            verdicts[mail.from_addr] = bool(unchecked_accounts) or _sent_by_any_account(
-                mail.from_addr, providers, failed_accounts
+            verdicts[mail.from_addr] = _look_up_sent_signals(
+                mail.from_addr, providers, set(unchecked_accounts), failed_accounts
             )
-        if verdicts[mail.from_addr]:
-            mail.signals.user_has_sent_to_sender = True
+        sent: bool
+        unchecked: list[str]
+        sent, unchecked = verdicts[mail.from_addr]
+        mail.signals.user_has_sent_to_sender = sent
+        mail.signals.sent_unchecked_accounts = list(unchecked)
 
 
-def _sent_by_any_account(address: str, providers: ProviderSet, failed_accounts: set[str]) -> bool:
-    """Tell whether any provider sent mail to an address, treating errors as yes.
+def _look_up_sent_signals(
+    address: str,
+    providers: ProviderSet,
+    unreachable_accounts: set[str],
+    failed_accounts: set[str],
+) -> tuple[bool, list[str]]:
+    """Ask the checkable accounts whether the user sent mail to an address.
 
     Args:
         address: Lowercase sender address.
         providers: The providers of all accounts.
+        unreachable_accounts: Accounts that are never asked.
         failed_accounts: Accounts whose lookup already raised during this call. Updated in
             place: a provider that raises is added and the error is logged once.
 
     Returns:
-        True when a provider answers yes, raises now, or raised on an earlier lookup.
+        A pair. The first item is True when a checked account reported a sent mail. The
+        second is the sorted ids of the accounts that could not be checked, empty when the
+        first item is True.
     """
     for account_id, provider in providers.items():
-        if account_id in failed_accounts:
-            return True
+        if account_id in unreachable_accounts or account_id in failed_accounts:
+            continue
         try:
             if provider.has_sent_to(address):
-                return True
+                return True, []
         except Exception:
-            log.exception("sent lookup failed for account %s, assuming yes", account_id)
+            log.exception("sent lookup failed for account %s", account_id)
             failed_accounts.add(account_id)
-            return True
-    return False
+    return False, sorted(unreachable_accounts | failed_accounts)
 
 
 def run_pipeline(
@@ -368,12 +380,17 @@ def prune_dry_runs(settings: Settings) -> list[Path]:
 
     Returns:
         The paths that were deleted, oldest first. Empty when nothing was deleted.
+
+    Raises:
+        OSError: If a stale store cannot be deleted.
     """
     if not settings.dry_run_dir.is_dir():
         return []
-    files = sorted(settings.dry_run_dir.glob("*.db"), key=lambda found: found.name)
-    keep = max(settings.dry_run_keep, 1)
-    stale = files[: max(len(files) - keep, 0)]
+    dry_run_files: list[Path] = sorted(
+        settings.dry_run_dir.glob("*.db"), key=lambda found: found.name
+    )
+    keep_count: int = max(settings.dry_run_keep, 1)
+    stale: list[Path] = dry_run_files[: max(len(dry_run_files) - keep_count, 0)]
     for path in stale:
         path.unlink()
     return stale
@@ -636,9 +653,9 @@ def _apply(
     """Apply one decision: label, star, unsubscribe gate and delete approvals.
 
     With `providers` set, the provider of the mail's account is changed. When that account
-    is not in `providers`, the decision is logged as a `skipped` `apply` action and nothing
-    else happens. With `providers` None, nothing touches a mailbox. In a dry run each
-    would-be change is logged as a `skipped` action named
+    is not in `providers`, the decision is logged as a `skipped` `apply` action (once, not
+    again while that entry is still the newest for the mail) and nothing else happens. With
+    `providers` None, nothing touches a mailbox. In a dry run each would-be change is logged as a `skipped` action named
     `dry-run: <action>`, and unsubscribes are logged the same way. The unsubscribe gate
     (`evaluate_unsubscribe`) decides between an automatic unsubscribe, an approval, or
     nothing. Delete candidates always become a `delete` approval. Senders already in
@@ -661,9 +678,16 @@ def _apply(
     if providers is not None:
         provider = providers.get(mail.account_id)
         if provider is None:
-            store.log_action(
-                mail.id, "apply", "skipped", f"account {mail.account_id} not available"
+            detail: str = f"account {mail.account_id} not available"
+            latest: ActionRecord | None = store.latest_action(mail.id)
+            already_logged: bool = (
+                latest is not None
+                and latest.action == "apply"
+                and latest.status == "skipped"
+                and latest.detail == detail
             )
+            if not already_logged:
+                store.log_action(mail.id, "apply", "skipped", detail)
             return False
 
     def plan(action: str) -> None:

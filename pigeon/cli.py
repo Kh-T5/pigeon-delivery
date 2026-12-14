@@ -7,6 +7,7 @@ import getpass
 import imaplib
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -175,6 +176,40 @@ def _authorize_gmail(settings: Settings, account_id: str) -> str:
     return fetch_profile_address(service)
 
 
+def _reauthorize_gmail(settings: Settings, account: Account) -> None:
+    """Sign in again and replace the token only when the profile is the registered address.
+
+    The sign-in writes to `<token>.pending` next to the token. A matching address moves
+    it over the token atomically; any other outcome deletes it and keeps the old token.
+
+    Args:
+        settings: Runtime settings.
+        account: Registered Gmail account to authorize again.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message naming both addresses when the signed-in address differs.
+    """
+    token_path: Path = gmail_token_path(settings, account.id)
+    pending_path: Path = token_path.with_name(f"{token_path.name}.pending")
+    pending_path.unlink(missing_ok=True)
+    try:
+        service: Any = get_service(
+            settings.credentials_path, pending_path, account.id, interactive=True
+        )
+        signed_in_address: str = fetch_profile_address(service)
+        if signed_in_address.lower() != account.address.lower():
+            sys.exit(
+                f"signed in as {signed_in_address} but account {account.id} is "
+                f"{account.address}; the token was not changed"
+            )
+        os.replace(pending_path, token_path)
+    finally:
+        pending_path.unlink(missing_ok=True)
+
+
 def _check_imap_password(account: Account) -> str:
     """Ask for the IMAP password of an account and check that the login works.
 
@@ -294,12 +329,13 @@ def _accounts_auth(arguments: argparse.Namespace, settings: Settings) -> None:
         None.
 
     Raises:
-        SystemExit: With a message when the account is unknown or the IMAP login fails.
+        SystemExit: With a message when the account is unknown, the IMAP login fails or
+            the Gmail sign-in is another address than the registered one.
     """
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
     account: Account = _require_account(registry, arguments.id)
     if account.provider == "gmail":
-        _authorize_gmail(settings, account.id)
+        _reauthorize_gmail(settings, account)
     else:
         set_imap_password(account.id, _check_imap_password(account))
     print(f"Authorized account {account.id}")
@@ -328,7 +364,7 @@ def _accounts_remove(arguments: argparse.Namespace, settings: Settings) -> None:
     print(f"Removed account {account.id}; its stored mails are kept")
 
 
-def _cmd_accounts(arguments: argparse.Namespace, settings: Settings) -> None:
+def _command_accounts(arguments: argparse.Namespace, settings: Settings) -> None:
     """Run one of the `accounts` subcommands.
 
     Args:
@@ -423,7 +459,7 @@ def _configure_progress_logging() -> None:
     logger.addHandler(handler)
 
 
-def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
+def _command_run(arguments: argparse.Namespace, settings: Settings) -> None:
     """Run the pipeline once, then print the summary and exit with `run_exit_code`.
 
     With `--fixture` the mails come from a JSON file, nothing touches a mailbox and the run
@@ -486,7 +522,7 @@ def _cmd_run(arguments: argparse.Namespace, settings: Settings) -> None:
     sys.exit(run_exit_code(summary))
 
 
-def _cmd_approve(
+def _command_approve(
     arguments: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
 ) -> None:
     """List the pending approvals, or approve or reject one.
@@ -552,7 +588,7 @@ def _cmd_approve(
     print(f"approval {result.id}: {result.status}")
 
 
-def _cmd_serve(arguments: argparse.Namespace, settings: Settings) -> None:
+def _command_serve(arguments: argparse.Namespace, settings: Settings) -> None:
     """Start the API server on localhost.
 
     Args:
@@ -607,7 +643,7 @@ def _dispatch(
     """
     match arguments.command:
         case "accounts":
-            _cmd_accounts(arguments, settings)
+            _command_accounts(arguments, settings)
         case "provision":
             import anthropic
 
@@ -619,11 +655,11 @@ def _dispatch(
                 f"(coordinator {agent_ids.coordinator_id})"
             )
         case "run":
-            _cmd_run(arguments, settings)
+            _command_run(arguments, settings)
         case "approve":
-            _cmd_approve(arguments, settings, parser)
+            _command_approve(arguments, settings, parser)
         case "serve":
-            _cmd_serve(arguments, settings)
+            _command_serve(arguments, settings)
 
 
 if __name__ == "__main__":

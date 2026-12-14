@@ -1,6 +1,6 @@
 # tests/: backend test suite
 
-pytest suite for `pigeon/`: 347 tests, all passing, about 2 s. Test files are Python, so `.claude/rules/python.md` applies to them too.
+pytest suite for `pigeon/`: 360 tests, all passing, about 2 s. Test files are Python, so `.claude/rules/python.md` applies to them too.
 
 ## Commands
 
