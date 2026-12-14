@@ -100,10 +100,17 @@ def fetch_for_run(
     Returns:
         The fetched mails.
     """
-    mode, hours, max_results = fetch_window(store, settings, now)
-    log.info("fetching mails: %s, last %d hours, at most %d", mode, hours, max_results)
-    started = time.monotonic()
-    mails = fetcher.fetch_recent(lookback_hours=hours, max_results=max_results)
+    mode: str
+    lookback_hours: int
+    max_results: int
+    mode, lookback_hours, max_results = fetch_window(store, settings, now)
+    log.info(
+        "fetching mails: %s, last %d hours, at most %d", mode, lookback_hours, max_results
+    )
+    started: float = time.monotonic()
+    mails: list[MailItem] = fetcher.fetch_recent(
+        lookback_hours=lookback_hours, max_results=max_results
+    )
     log.info("fetched %d mails in %.1fs", len(mails), time.monotonic() - started)
     return mails
 
@@ -148,10 +155,10 @@ def run_pipeline(
         raise RunInProgress()
     if not dry_run:
         return _plan_and_execute(mails, settings, swarm, store, actions, dry_run=False)
-    path = dry_run_path(settings)
-    dry_store = create_dry_run_store(store, path)
+    path: Path = dry_run_path(settings)
+    dry_store: Store = create_dry_run_store(store, path)
     try:
-        summary = _plan_and_execute(mails, settings, swarm, dry_store, actions, dry_run=True)
+        summary: RunSummary = _plan_and_execute(mails, settings, swarm, dry_store, actions, dry_run=True)
     finally:
         dry_store.close()
         prune_dry_runs(settings)
@@ -252,12 +259,12 @@ def _plan_and_execute(
     """
     for mail in mails:
         store.upsert_mail(mail)
-    todo = [mail for mail in mails if not store.is_decided(mail.id)]
-    seen = {mail.id for mail in todo}
+    todo: list[MailItem] = [mail for mail in mails if not store.is_decided(mail.id)]
+    seen: set[str] = {mail.id for mail in todo}
     todo += [
         mail for mail in store.list_undecided_mails(settings.backfill_max) if mail.id not in seen
     ]
-    run_id = store.start_run(dry_run)
+    run_id: str = store.start_run(dry_run)
     try:
         return _execute_run(run_id, todo, settings, swarm, store, actions, dry_run)
     except BaseException as error:
@@ -298,26 +305,26 @@ def _execute_run(
     Returns:
         The `RunSummary` of the run, with the digest already stored on the run.
     """
-    summary = RunSummary(run_id=run_id)
-    live = actions is not None and not dry_run
+    summary: RunSummary = RunSummary(run_id=run_id)
+    live: bool = actions is not None and not dry_run
     if live:
         actions.ensure_labels()
 
     digests: list[str] = []
-    all_ran = True
+    all_ran: bool = True
     stop_message: str | None = None
-    size = settings.batch_size
-    total_batches = math.ceil(len(todo) / size)
+    size: int = settings.batch_size
+    total_batches: int = math.ceil(len(todo) / size)
     for index, start in enumerate(range(0, len(todo), size), start=1):
-        batch = todo[start : start + size]
+        batch: list[MailItem] = todo[start : start + size]
         log.info("batch %d/%d started (%d mails)", index, total_batches, len(batch))
-        started = time.monotonic()
+        started: float = time.monotonic()
         try:
             parsed = swarm.run_batch(batch)
         except SwarmAccountError as error:
             log.error("batch %d/%d stopped the run: %s", index, total_batches, error)
             stop_message = str(error)
-            remaining = todo[start:]
+            remaining: list[MailItem] = todo[start:]
             for mail in remaining:
                 store.mark_undecided(run_id, mail.id)
             summary.undecided += len(remaining)
@@ -336,7 +343,7 @@ def _execute_run(
                 len(batch),
             )
             continue
-        by_id = {mail.id: mail for mail in batch}
+        by_id: dict[str, MailItem] = {mail.id: mail for mail in batch}
         for mail_id in parsed.undecided:
             store.mark_undecided(run_id, mail_id)
         summary.undecided += len(parsed.undecided)
@@ -373,6 +380,7 @@ def _execute_run(
     if stop_message is not None:
         digests.insert(0, f"Run stopped: {stop_message}")
     summary.digest = "\n\n".join(digests) if todo else NO_NEW_MAIL
+    status: str
     if stop_message is not None:
         status = "failed"
     elif all_ran and summary.undecided == 0:
@@ -438,6 +446,8 @@ def _apply(
         if decision.flag_today:
             plan("flag_important")
 
+    action: UnsubAction
+    reasons: list[str]
     action, reasons = evaluate_unsubscribe(mail, decision, settings.ad_threshold)
     if action == UnsubAction.AUTO:
         if store.was_unsubscribed(mail.account_id, mail.from_addr):
@@ -451,29 +461,48 @@ def _apply(
         summary.approvals_added += store.ensure_approval(mail.id, "unsubscribe", reasons)[1]
 
     if decision.delete_candidate:
-        reason = decision.delete_reason or "flagged as delete candidate"
+        reason: str = decision.delete_reason or "flagged as delete candidate"
         summary.approvals_added += store.ensure_approval(mail.id, "delete", [reason])[1]
 
 
 def resolve_approval(
     store: Store, actions: GmailActions, approval_id: int, approve: bool
 ) -> Approval:
-    approval = store.get_approval(approval_id)
+    """Approve or reject a pending approval and run its Gmail action when approved.
+
+    The approval is claimed atomically, so two concurrent resolutions can never both run
+    the action. An approved approval ends `done` when the action worked and `failed`
+    otherwise, including when the mail is gone. It never stays `approved`, even when the
+    action raises.
+
+    Args:
+        store: Persistence layer holding the approval and its mail.
+        actions: Gmail actions used to trash the mail or unsubscribe from the sender.
+        approval_id: Identifier of the approval to resolve.
+        approve: True to approve and perform the action, False to reject.
+
+    Returns:
+        The approval in its final state.
+
+    Raises:
+        KeyError: If the approval does not exist.
+        ValueError: If the approval is not pending.
+    """
+    approval: Approval | None = store.get_approval(approval_id)
     if approval is None:
         raise KeyError(f"approval {approval_id} not found")
-    # The claim is atomic, so two concurrent approvals can never both run the action.
     if not store.claim_approval(approval_id, "approved" if approve else "rejected"):
         raise ValueError(f"approval {approval_id} is not pending")
     if approve:
-        ok = False
+        succeeded: bool = False
         try:
-            mail = store.get_mail(approval.mail_id)
+            mail: MailItem | None = store.get_mail(approval.mail_id)
             if mail is None:
-                ok = False
+                succeeded = False
             elif approval.kind == "delete":
-                ok = actions.trash(mail)
+                succeeded = actions.trash(mail)
             else:
-                ok = actions.unsubscribe(mail, allow_get=True)
-        finally:  # never leave a claimed approval stuck in "approved"
-            store.resolve_approval(approval_id, "done" if ok else "failed")
+                succeeded = actions.unsubscribe(mail, allow_get=True)
+        finally:
+            store.resolve_approval(approval_id, "done" if succeeded else "failed")
     return store.get_approval(approval_id)
