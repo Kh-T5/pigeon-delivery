@@ -31,7 +31,7 @@ jobs:
 
   app:
     name: App package (swift test)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
