@@ -528,8 +528,10 @@ def create_app(deps: Deps) -> FastAPI:
 def build_deps(settings: Settings) -> Deps:
     """Build the real dependencies, each created on first use and then cached.
 
-    The account registry is re-read on every `accounts()` call. Providers are cached per
-    account id.
+    The account registry is re-read on every `accounts()` call. Providers are never cached:
+    each `providers()` or `provider_for()` call builds fresh ones from the current registry
+    entry, so the per-run Sent lookup memo, the stored credentials and a re-added account
+    are never stale.
 
     Args:
         settings: Runtime settings.
@@ -541,7 +543,6 @@ def build_deps(settings: Settings) -> Deps:
     lock: threading.RLock = threading.RLock()
     cache: dict[str, Any] = {}
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
-    provider_cache: dict[str, MailProvider] = {}
     http: httpx.Client = httpx.Client()
 
     def once(key: str, make: Callable[[], Any]) -> Any:
@@ -573,23 +574,6 @@ def build_deps(settings: Settings) -> Deps:
         except AccountRegistryError as error:
             raise HTTPException(503, str(error)) from error
 
-    def cached_provider(account: Account) -> MailProvider:
-        """Build the provider of an account on first use and return the cached one after.
-
-        Args:
-            account: The registered account.
-
-        Returns:
-            The provider.
-
-        Raises:
-            AuthRequired: When the account has no authorization.
-        """
-        with lock:
-            if account.id not in provider_cache:
-                provider_cache[account.id] = build_provider(account, settings, store, http)
-            return provider_cache[account.id]
-
     def providers() -> tuple[ProviderSet, dict[str, str]]:
         """Return the available providers and the unavailable ones with their reason.
 
@@ -601,7 +585,7 @@ def build_deps(settings: Settings) -> Deps:
         unavailable: dict[str, str] = {}
         for account in accounts():
             try:
-                available[account.id] = cached_provider(account)
+                available[account.id] = build_provider(account, settings, store, http)
             except Exception as error:  # noqa: BLE001
                 unavailable[account.id] = f"{type(error).__name__}: {error}"
         return available, unavailable
@@ -621,7 +605,7 @@ def build_deps(settings: Settings) -> Deps:
         for account in accounts():
             if account.id == account_id:
                 try:
-                    return cached_provider(account)
+                    return build_provider(account, settings, store, http)
                 except AuthRequired as error:
                     raise HTTPException(503, str(error)) from error
         raise HTTPException(404, f"unknown account {account_id}")

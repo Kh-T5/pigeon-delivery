@@ -3,6 +3,7 @@
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
@@ -11,7 +12,8 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from pigeon.accounts.model import Account
-from pigeon.api import Deps, create_app
+from pigeon.accounts.registry import AccountRegistry
+from pigeon.api import Deps, build_deps, create_app
 from pigeon.config import Settings
 from pigeon.pipeline import FetchResult, RunSummary
 from pigeon.store import Store
@@ -1012,3 +1014,90 @@ def test_run_response_lists_accounts(store: Store, monkeypatch: pytest.MonkeyPat
     client: TestClient = TestClient(create_app(make_deps(store)))
     body: dict[str, Any] = client.post("/runs", json={"dry_run": True}).json()
     assert body["accounts"] == {"work": "ok", "home": "AuthRequired: expired"}
+
+
+def real_deps_with_registry(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accounts: list[Account]
+) -> tuple[Deps, AccountRegistry]:
+    """Build the real dependencies over a registry on tmp_path with a fake provider factory.
+
+    Args:
+        store: The store fixture, whose path the settings point to.
+        tmp_path: Pytest temporary directory holding the registry file.
+        monkeypatch: Pytest fixture used to replace the provider factory.
+        accounts: The accounts to register.
+
+    Returns:
+        The dependencies and the registry that backs them.
+    """
+    settings: Settings = Settings(
+        db_path=tmp_path / "pigeon.db", accounts_path=tmp_path / "registry.json"
+    )
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    for account in accounts:
+        registry.add(account)
+
+    def build_fake_provider(account: Account, *unused_arguments: Any) -> Any:
+        """Return a fresh placeholder object that records the account it was built for.
+
+        Args:
+            account: The registered account.
+            *unused_arguments: Settings, store and HTTP client, ignored.
+
+        Returns:
+            A new object holding the account.
+        """
+        return SimpleNamespace(account=account)
+
+    monkeypatch.setattr("pigeon.api.build_provider", build_fake_provider)
+    return build_deps(settings), registry
+
+
+def test_real_deps_build_fresh_providers_on_each_call(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Successive calls never share a provider, so the per-run Sent memo cannot go stale.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the provider factory.
+
+    Returns:
+        None.
+    """
+    deps, _ = real_deps_with_registry(
+        store,
+        tmp_path,
+        monkeypatch,
+        [Account(id="work", provider="gmail", address="me@example.com")],
+    )
+    first: Any = deps.providers()[0]["work"]
+    second: Any = deps.providers()[0]["work"]
+    assert first is not second
+    assert deps.provider_for("work") is not deps.provider_for("work")
+
+
+def test_real_deps_provider_for_follows_registry_changes(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After an account is removed and added again under the same id, the new entry is used.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the provider factory.
+
+    Returns:
+        None.
+    """
+    deps, registry = real_deps_with_registry(
+        store,
+        tmp_path,
+        monkeypatch,
+        [Account(id="work", provider="gmail", address="old@example.com")],
+    )
+    assert deps.provider_for("work").account.address == "old@example.com"
+    registry.remove("work")
+    registry.add(Account(id="work", provider="gmail", address="new@example.com"))
+    assert deps.provider_for("work").account.address == "new@example.com"
