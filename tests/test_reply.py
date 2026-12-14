@@ -166,7 +166,7 @@ def test_extract_draft_none():
 
 def test_save_draft_delegates():
     calls = []
-    actions = NS(create_draft=lambda m, b: calls.append((m.id, b)) or "d1")
+    actions = NS(create_draft=lambda m, b, sender, thread: calls.append((m.id, b)) or "d1")
     assert save_draft(actions, mail(), "text") == "d1"
     assert calls == [("work:m1", "text")]
 

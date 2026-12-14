@@ -69,7 +69,7 @@ class FakeActions:
     def unsubscribe(self, mail, allow_get=False):
         return True
 
-    def create_draft(self, mail, body):
+    def create_draft(self, mail, body, from_address, thread_id):
         return self.draft_id
 
 

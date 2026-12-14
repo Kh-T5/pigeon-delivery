@@ -358,11 +358,11 @@ def test_non_first_messages_share_one_threads_get(tmp_path):
     assert [item.signals.thread_started_by_user for item in items] == [False, False]
 
 
-def test_has_sent_to_queried_once_per_sender(tmp_path):
-    """Two mails from the same sender trigger one Sent search."""
+def test_fetch_recent_issues_no_sent_search(tmp_path):
+    """Fetching leaves the sent signal False and issues no Sent search."""
     raws = {"a2": _raw_message("a2", "t_a2"), "a3": _raw_message("a3", "t_a3")}
     svc = CountingFake({None: {"messages": [{"id": "a2"}, {"id": "a3"}]}}, raws)
     fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     items = fetcher.fetch_recent(24, 5)
-    assert len(svc.sent_queries()) == 1
+    assert svc.sent_queries() == []
     assert [item.signals.user_has_sent_to_sender for item in items] == [False, False]

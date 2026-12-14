@@ -287,7 +287,7 @@ def test_create_draft_threads_reply(store):
     svc = FakeGmail()
     a = make_actions(store, svc)
     mail = make_mail(subject="Lunch?")
-    assert a.create_draft(mail, "Sure!") == "draft1"
+    assert a.create_draft(mail, "Sure!", "me@x.com", mail.thread_id) == "draft1"
     body = svc.named("drafts.create")[0]["body"]
     assert body["message"]["threadId"] == mail.thread_id
     msg = email.message_from_bytes(base64.urlsafe_b64decode(body["message"]["raw"]))
@@ -299,11 +299,11 @@ def test_create_draft_threads_reply(store):
 def test_create_draft_no_double_re_and_failure(store):
     svc = FakeGmail()
     a = make_actions(store, svc)
-    a.create_draft(make_mail(subject="RE: x"), "b")
+    a.create_draft(make_mail(subject="RE: x"), "b", "me@x.com", None)
     raw = svc.named("drafts.create")[0]["body"]["message"]["raw"]
     assert email.message_from_bytes(base64.urlsafe_b64decode(raw))["Subject"] == "RE: x"
     bad = make_actions(store, FakeGmail(fail={"drafts.create": 403}))
-    assert bad.create_draft(make_mail(), "b") is None
+    assert bad.create_draft(make_mail(), "b", "me@x.com", None) is None
     assert last_action(store).status == "failed"
 
 

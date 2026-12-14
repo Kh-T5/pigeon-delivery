@@ -31,7 +31,7 @@ def extract_draft(text: str) -> str | None:
 
 
 def save_draft(actions: GmailActions, mail: MailItem, body: str) -> str | None:
-    return actions.create_draft(mail, body)
+    return actions.create_draft(mail, body, "", mail.thread_id)
 
 
 def build_context(mail: MailItem, decision: Decision | None, message: str) -> str:

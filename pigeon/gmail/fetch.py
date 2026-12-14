@@ -257,7 +257,8 @@ class GmailFetcher:
             now: Epoch seconds marking the window end. Defaults to the current time.
 
         Returns:
-            Parsed mails with their history signals filled in.
+            Parsed mails with their thread signal filled in. `user_has_sent_to_sender`
+            stays False: the pipeline fills it across accounts through `has_sent_to`.
         """
         now = time.time() if now is None else now
         query = f"in:inbox after:{int(now) - lookback_hours * 3600}"
@@ -294,6 +295,5 @@ class GmailFetcher:
                 if error.status_code != 404:
                     raise
                 continue
-            item.signals.user_has_sent_to_sender = self.has_sent_to(item.from_addr)
             items.append(item)
         return items

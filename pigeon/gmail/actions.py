@@ -12,6 +12,7 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
 
 from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
+from pigeon.providers.message import build_reply_message
 from pigeon.providers.unsubscribe import run_unsubscribe
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem
@@ -197,26 +198,30 @@ class GmailActions:
         self.store.log_action(mail.id, "trash", "ok")
         return True
 
-    def create_draft(self, mail: MailItem, body: str) -> str | None:
-        msg = EmailMessage()
-        msg["To"] = mail.from_addr
-        subject = mail.subject
-        msg["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
-        if mail.message_id_header:
-            msg["In-Reply-To"] = mail.message_id_header
-            msg["References"] = mail.message_id_header
-        msg.set_content(body)
+    def create_draft(
+        self, reply_to: MailItem, body: str, from_address: str, thread_id: str | None
+    ) -> str | None:
+        """Save a reply draft in this Gmail account without sending it.
+
+        Args:
+            reply_to: Mail being answered.
+            body: Plain-text reply body.
+            from_address: Address of this account, used as the From header.
+            thread_id: Gmail thread to attach the draft to, or None to start none.
+
+        Returns:
+            The Gmail draft id, or None when Gmail refused the request.
+        """
+        message = build_reply_message(reply_to, body, from_address)
+        draft_message: dict[str, str] = {"raw": _raw(message)}
+        if thread_id is not None:
+            draft_message["threadId"] = thread_id
         try:
             draft = self._execute(
-                self.service.users()
-                .drafts()
-                .create(
-                    userId="me",
-                    body={"message": {"raw": _raw(msg), "threadId": mail.thread_id}},
-                )
+                self.service.users().drafts().create(userId="me", body={"message": draft_message})
             )
-        except HttpError as e:
-            self._fail(mail.id, "create_draft", e)
+        except HttpError as error:
+            self._fail(reply_to.id, "create_draft", error)
             return None
-        self.store.log_action(mail.id, "create_draft", "ok", draft["id"])
+        self.store.log_action(reply_to.id, "create_draft", "ok", draft["id"])
         return draft["id"]
