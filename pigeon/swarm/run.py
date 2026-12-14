@@ -18,6 +18,29 @@ from pigeon.swarm.schema import Decision, MailItem
 BETA = "managed-agents-2026-04-01"
 DECISIONS_FILE = "decisions.json"
 LIST_RETRIES = 3  # extra listings after the first, 1 s apart (indexing lag)
+FATAL_ERROR_TYPES = frozenset({"billing_error", "authentication_error", "permission_error"})
+
+
+def is_account_error(error: anthropic.APIStatusError) -> bool:
+    """Tell whether an API error means the account cannot make requests at all.
+
+    A zero credit balance is refused when the session is created, as a 400
+    `invalid_request_error` whose message mentions the credit balance, not as a
+    `billing_error` event inside the session.
+
+    Args:
+        error: The error raised by the Anthropic client.
+
+    Returns:
+        True for authentication, permission and credit-balance errors.
+    """
+    if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return True
+    body = error.body if isinstance(error.body, dict) else {}
+    inner = body.get("error") if isinstance(body.get("error"), dict) else {}
+    if inner.get("type") in FATAL_ERROR_TYPES:
+        return True
+    return "credit balance" in str(error.message).lower()
 
 
 def session_budget(budget_cents: int) -> dict:
@@ -47,6 +70,10 @@ def deny_confirmations(
 
 class DecisionsFormatError(Exception):
     """decisions.json is missing or its top level is unusable."""
+
+
+class SwarmAccountError(Exception):
+    """The Anthropic account cannot run sessions (billing, authentication or permission)."""
 
 
 @dataclass
@@ -126,8 +153,54 @@ class SwarmRunner:
         self.budget_cents = budget_cents
         self.on_event = on_event
         self.sleep = sleep
+        self.list_cost_amount: str | None = None
 
     def run_batch(self, mails: list[MailItem]) -> ParsedBatch:
+        """Decide one batch in a fresh session, retrying the output once on a format error.
+
+        Args:
+            mails: The mails of the batch.
+
+        Returns:
+            The parsed decisions. Mails without a usable decision are listed as undecided.
+
+        Raises:
+            SwarmAccountError: If the session reports a fatal account error, or the API
+                refuses a request for one (authentication, permission or credit balance).
+        """
+        self.list_cost_amount = None
+        try:
+            return self._decide(mails)
+        except anthropic.APIStatusError as error:
+            if is_account_error(error):
+                raise SwarmAccountError(error.message) from error
+            raise
+        finally:
+            self._report_cost()
+
+    def _report_cost(self) -> None:
+        """Emit the list cost of the last session, when the session reported one.
+
+        Returns:
+            None.
+        """
+        if self.list_cost_amount is None:
+            return
+        try:
+            cents = int(self.list_cost_amount)
+        except ValueError:
+            return
+        self.on_event(f"[cost] batch list cost ${cents / 100:.2f}")
+
+    def _decide(self, mails: list[MailItem]) -> ParsedBatch:
+        """Run the coordinator session for one batch, with one correction retry.
+
+        Args:
+            mails: The mails of the batch.
+
+        Returns:
+            The parsed decisions. Mails without a usable decision are listed as undecided.
+        """
         expected = {m.id for m in mails}
         all_undecided = ParsedBatch(undecided=set(expected))
         session = self.client.beta.sessions.create(
@@ -159,7 +232,19 @@ class SwarmRunner:
         return all_undecided
 
     def _turn(self, session_id: str, text: str) -> str:
-        """Send a message and stream until the turn is over; return how it ended."""
+        """Send a message and stream until the turn is over; return how it ended.
+
+        Args:
+            session_id: Identifier of the Managed Agents session.
+            text: The user message to send.
+
+        Returns:
+            How the turn ended: `end_turn`, `budget_reached`, `retries_exhausted` or
+            `terminated`.
+
+        Raises:
+            SwarmAccountError: If the session reports a fatal account error.
+        """
         open_runs: set[str] = set()
         with self.client.beta.sessions.events.stream(session_id, betas=[BETA]) as stream:
             self.client.beta.sessions.events.send(
@@ -192,7 +277,27 @@ class SwarmRunner:
                             return reason
                     case "session.status_terminated":
                         return "terminated"
+                    case "session.error":
+                        error_type = getattr(getattr(event, "error", None), "type", "")
+                        if error_type in FATAL_ERROR_TYPES:
+                            message = getattr(event.error, "message", "") or error_type
+                            raise SwarmAccountError(message)
+                    case "session.usage":
+                        self._remember_cost(event)
         return "terminated"  # stream closed without a final idle
+
+    def _remember_cost(self, event) -> None:
+        """Keep the list cost reported by a `session.usage` event.
+
+        Args:
+            event: The usage event from the session stream.
+
+        Returns:
+            None.
+        """
+        amount = getattr(getattr(getattr(event, "usage", None), "list_cost", None), "amount", None)
+        if amount is not None:
+            self.list_cost_amount = str(amount)
 
     def _deny(self, session_id: str, stop_reason) -> None:
         deny_confirmations(self.client, session_id, stop_reason, self.on_event)

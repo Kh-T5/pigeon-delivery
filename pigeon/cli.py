@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -66,7 +67,8 @@ def _print_summary(summary: RunSummary) -> None:
     print(
         f"run {summary.run_id}: processed={summary.processed} flagged={summary.flagged} "
         f"auto_unsubscribed={summary.auto_unsubscribed} "
-        f"approvals_added={summary.approvals_added} undecided={summary.undecided}"
+        f"approvals_added={summary.approvals_added} undecided={summary.undecided} "
+        f"status={summary.status}"
     )
     if summary.dry_run_store:
         print(f"dry-run store: {summary.dry_run_store}")
@@ -74,8 +76,38 @@ def _print_summary(summary: RunSummary) -> None:
         print(f"\n{summary.digest}")
 
 
+def run_exit_code(summary: RunSummary) -> int:
+    """Choose the process exit code of `pigeon run`, so cron and scripts can see a stopped run.
+
+    Args:
+        summary: The summary returned by the pipeline.
+
+    Returns:
+        1 when the run ended `failed` (for example stopped by an Anthropic account error),
+        otherwise 0. A `partial` run exits 0: its undecided mails are retried next run.
+    """
+    return 1 if summary.status == "failed" else 0
+
+
+def _configure_progress_logging() -> None:
+    """Send the `pigeon` logger's INFO progress lines to stderr, leaving other loggers alone.
+
+    Returns:
+        None.
+    """
+    logger = logging.getLogger("pigeon")
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+
+
 def _cmd_run(args, settings: Settings) -> None:
     from pigeon.pipeline import fetch_for_run, run_pipeline
+
+    _configure_progress_logging()
     from pigeon.store import Store
     from pigeon.swarm.schema import MailItem
 
@@ -90,7 +122,7 @@ def _cmd_run(args, settings: Settings) -> None:
             dry_run=True,
         )
         _print_summary(summary)
-        return
+        sys.exit(run_exit_code(summary))
 
     import httpx
 
@@ -117,6 +149,7 @@ def _cmd_run(args, settings: Settings) -> None:
     except RunInProgress as e:
         sys.exit(str(e))
     _print_summary(summary)
+    sys.exit(run_exit_code(summary))
 
 
 def _cmd_approve(args, settings: Settings, parser: argparse.ArgumentParser) -> None:

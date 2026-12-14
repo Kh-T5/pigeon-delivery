@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ from pigeon.gmail.actions import GmailActions
 from pigeon.gmail.fetch import GmailFetcher
 from pigeon.policy import UnsubAction, evaluate_unsubscribe
 from pigeon.store import Approval, Store
-from pigeon.swarm.run import BatchRunner
+from pigeon.swarm.run import BatchRunner, SwarmAccountError
 from pigeon.swarm.schema import Decision, MailItem
 
 log = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ class RunSummary:
         undecided: Mails the swarm could not decide, left for the next run.
         digest: Markdown digest of the run, or the no-new-mail notice.
         dry_run_store: Path of the per-run dry-run database, empty for live runs.
+        status: Final status of the run: `ok`, `partial` or `failed`.
     """
 
     run_id: str
@@ -54,23 +56,56 @@ class RunSummary:
     undecided: int = 0
     digest: str = ""
     dry_run_store: str = ""
+    status: str = ""
 
 
-def fetch_for_run(
-    fetcher: GmailFetcher, store: Store, settings: Settings, now: datetime | None = None
-) -> list[MailItem]:
-    """Until a live run has finished ok, backfill a month; afterwards look back
-    `lookback_hours`, or further to cover the gap since the last ok live run (max a month)."""
+def fetch_window(
+    store: Store, settings: Settings, now: datetime | None = None
+) -> tuple[str, int, int]:
+    """Choose the fetch mode, look-back window and result cap for this run.
+
+    Until a live run has finished ok, the mode is `backfill`: a month of mail, capped at
+    `backfill_max`. Afterwards the mode is `incremental`: the look-back is `lookback_hours`,
+    widened to cover the gap since the last ok live run (at most a month).
+
+    Args:
+        store: Persistence layer holding the run history.
+        settings: Runtime settings providing `lookback_hours` and `backfill_max`.
+        now: Current time, defaulting to the UTC clock. Injected by tests.
+
+    Returns:
+        A tuple of the mode name, the look-back in hours and the maximum number of results.
+    """
     if not store.has_live_run():
-        return fetcher.fetch_recent(
-            lookback_hours=BACKFILL_HOURS, max_results=settings.backfill_max
-        )
+        return "backfill", BACKFILL_HOURS, settings.backfill_max
     hours = settings.lookback_hours
     last = store.last_ok_live_run_started_at()
     if last is not None:
         gap = ((now or datetime.now(UTC)) - last).total_seconds() / 3600
         hours = min(max(hours, math.ceil(gap)), BACKFILL_HOURS)
-    return fetcher.fetch_recent(lookback_hours=hours, max_results=INCREMENTAL_MAX)
+    return "incremental", hours, INCREMENTAL_MAX
+
+
+def fetch_for_run(
+    fetcher: GmailFetcher, store: Store, settings: Settings, now: datetime | None = None
+) -> list[MailItem]:
+    """Fetch the mails for one run and log the window and the elapsed time.
+
+    Args:
+        fetcher: Gmail fetcher used to list and parse the mails.
+        store: Persistence layer holding the run history.
+        settings: Runtime settings providing the look-back and caps.
+        now: Current time, defaulting to the UTC clock. Injected by tests.
+
+    Returns:
+        The fetched mails.
+    """
+    mode, hours, max_results = fetch_window(store, settings, now)
+    log.info("fetching mails: %s, last %d hours, at most %d", mode, hours, max_results)
+    started = time.monotonic()
+    mails = fetcher.fetch_recent(lookback_hours=hours, max_results=max_results)
+    log.info("fetched %d mails in %.1fs", len(mails), time.monotonic() - started)
+    return mails
 
 
 def run_pipeline(
@@ -242,11 +277,14 @@ def _execute_run(
     """Decide the work list batch by batch, apply the decisions and close the run.
 
     Each batch goes to the swarm. A batch that raises marks all its mails undecided and
-    makes the run `partial`. Decisions are saved, then applied with `_apply`. On a live run
-    every applied decision is marked applied. A live run also applies decisions still
-    unapplied in the store, which only a live run that crashed mid-apply leaves behind.
-    A dry run never applies anything and never calls Gmail. The run is closed with status
-    `ok` when every batch ran and nothing is undecided, otherwise `partial`.
+    makes the run `partial`. A `SwarmAccountError` (billing, authentication or permission)
+    stops the run: the failing batch and every later batch are marked undecided, no further
+    batch is sent, and the run is closed `failed` with a digest starting with "Run stopped:".
+    Decisions are saved, then applied with `_apply`. On a live run every applied decision is
+    marked applied. A live run also applies decisions still unapplied in the store, which
+    only a live run that crashed mid-apply leaves behind, even after a stop. A dry run never
+    applies anything and never calls Gmail. Otherwise the run is closed with status `ok` when
+    every batch ran and nothing is undecided, else `partial`. Progress is logged per batch.
 
     Args:
         run_id: Identifier of the `runs` row opened by `run_pipeline`.
@@ -267,17 +305,36 @@ def _execute_run(
 
     digests: list[str] = []
     all_ran = True
+    stop_message: str | None = None
     size = settings.batch_size
-    for start in range(0, len(todo), size):
+    total_batches = math.ceil(len(todo) / size)
+    for index, start in enumerate(range(0, len(todo), size), start=1):
         batch = todo[start : start + size]
+        log.info("batch %d/%d started (%d mails)", index, total_batches, len(batch))
+        started = time.monotonic()
         try:
             parsed = swarm.run_batch(batch)
+        except SwarmAccountError as error:
+            log.error("batch %d/%d stopped the run: %s", index, total_batches, error)
+            stop_message = str(error)
+            remaining = todo[start:]
+            for mail in remaining:
+                store.mark_undecided(run_id, mail.id)
+            summary.undecided += len(remaining)
+            break
         except Exception:
             log.exception("swarm batch failed")
             all_ran = False
             for mail in batch:
                 store.mark_undecided(run_id, mail.id)
             summary.undecided += len(batch)
+            log.info(
+                "batch %d/%d finished in %.1fs: 0 decided, %d undecided",
+                index,
+                total_batches,
+                time.monotonic() - started,
+                len(batch),
+            )
             continue
         by_id = {mail.id: mail for mail in batch}
         for mail_id in parsed.undecided:
@@ -299,14 +356,30 @@ def _execute_run(
             )
             if live:
                 store.mark_applied(decision.mail_id)
+        log.info(
+            "batch %d/%d finished in %.1fs: %d decided, %d undecided",
+            index,
+            total_batches,
+            time.monotonic() - started,
+            len(parsed.decisions),
+            len(parsed.undecided),
+        )
 
     if live:
         for mail, decision in store.list_unapplied_decisions():
             _apply(mail, decision, settings, store, actions, summary, dry_run=False)
             store.mark_applied(mail.id)
 
+    if stop_message is not None:
+        digests.insert(0, f"Run stopped: {stop_message}")
     summary.digest = "\n\n".join(digests) if todo else NO_NEW_MAIL
-    status = "ok" if all_ran and summary.undecided == 0 else "partial"
+    if stop_message is not None:
+        status = "failed"
+    elif all_ran and summary.undecided == 0:
+        status = "ok"
+    else:
+        status = "partial"
+    summary.status = status
     store.finish_run(run_id, status, summary.digest)
     return summary
 

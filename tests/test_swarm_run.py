@@ -3,11 +3,14 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from types import SimpleNamespace as NS
 
+import anthropic
+import httpx
 import pytest
 
 from pigeon.agents.provision import PigeonIds
 from pigeon.swarm.run import (
     DecisionsFormatError,
+    SwarmAccountError,
     SwarmRunner,
     build_batch_message,
     parse_decisions,
@@ -236,3 +239,112 @@ def test_requires_action_is_denied():
     r.run_batch([mail("a")])
     conf = [e for evs in c.sent for e in evs if e["type"] == "user.tool_confirmation"]
     assert [(e["tool_use_id"], e["result"]) for e in conf] == [("tu_1", "deny"), ("tu_2", "deny")]
+
+
+def session_error(error_type: str, message: str) -> NS:
+    return NS(type="session.error", error=NS(type=error_type, message=message))
+
+
+@pytest.mark.parametrize(
+    "error_type", ["billing_error", "authentication_error", "permission_error"]
+)
+def test_fatal_session_error_raises_without_correction_message(error_type):
+    c = FakeClient(
+        [[session_error(error_type, "Your credit balance is too low"), idle("retries_exhausted")]],
+        [[]],
+    )
+    r, _ = runner(c)
+    with pytest.raises(SwarmAccountError, match="credit balance is too low"):
+        r.run_batch([mail("a")])
+    assert len(user_messages(c)) == 1
+    assert c.stream_calls == 1
+
+
+def test_other_session_error_keeps_retry_behaviour():
+    events = [session_error("unknown_error", "flaky"), idle()]
+    c = FakeClient([events], [[("decisions.json", T0, raw(dec("a")))]])
+    r, _ = runner(c)
+    assert [d.mail_id for d in r.run_batch([mail("a")]).decisions] == ["a"]
+
+
+def test_usage_event_reports_list_cost_once_per_batch():
+    events = [
+        NS(type="session.usage", usage=NS(list_cost=NS(amount="150"))),
+        NS(type="session.usage", usage=NS(list_cost=NS(amount="151"))),
+        idle(),
+    ]
+    c = FakeClient([events], [[("decisions.json", T0, raw(dec("a")))]])
+    r, log = runner(c)
+    r.run_batch([mail("a")])
+    assert [line for line in log if line.startswith("[cost]")] == ["[cost] batch list cost $1.51"]
+
+
+def test_no_usage_event_means_no_cost_line():
+    c = FakeClient([[idle()]], [[("decisions.json", T0, raw(dec("a")))]])
+    r, log = runner(c)
+    r.run_batch([mail("a")])
+    assert not [line for line in log if line.startswith("[cost]")]
+
+
+def _status_error(error_class: type, status: int, message: str, error_type: str):
+    """Build an Anthropic status error as the client would raise it.
+
+    Args:
+        error_class: The anthropic error class to instantiate.
+        status: HTTP status code of the fake response.
+        message: Error message returned by the API.
+        error_type: The `error.type` field of the response body.
+
+    Returns:
+        The constructed error.
+    """
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/sessions")
+    response = httpx.Response(status, request=request)
+    body = {"type": "error", "error": {"type": error_type, "message": message}}
+    return error_class(message, response=response, body=body)
+
+
+def _runner_failing_on_create(error: Exception) -> SwarmRunner:
+    """Build a runner whose session creation raises the given error.
+
+    Args:
+        error: The error `sessions.create` raises.
+
+    Returns:
+        A runner over a fake client that fails on session creation.
+    """
+    client = FakeClient([], [])
+
+    def refuse(**keywords: object) -> None:
+        raise error
+
+    client.beta.sessions.create = refuse
+    return SwarmRunner(client, IDS, 300, on_event=lambda line: None)
+
+
+def test_zero_credit_on_session_create_raises_account_error() -> None:
+    """A 400 credit-balance refusal at session creation stops the run as an account error."""
+    error = _status_error(
+        anthropic.BadRequestError,
+        400,
+        "Your credit balance is too low to access the Anthropic API.",
+        "invalid_request_error",
+    )
+    with pytest.raises(SwarmAccountError, match="credit balance is too low"):
+        _runner_failing_on_create(error).run_batch([mail("m1")])
+
+
+def test_authentication_error_on_session_create_raises_account_error() -> None:
+    """A 401 at session creation is an account error."""
+    error = _status_error(
+        anthropic.AuthenticationError, 401, "invalid x-api-key", "authentication_error"
+    )
+    with pytest.raises(SwarmAccountError):
+        _runner_failing_on_create(error).run_batch([mail("m1")])
+
+
+def test_other_bad_request_is_not_an_account_error() -> None:
+    """An unrelated 400 propagates unchanged, so the pipeline treats it as one failed batch."""
+    error = _status_error(anthropic.BadRequestError, 400, "bad field", "invalid_request_error")
+    with pytest.raises(anthropic.BadRequestError):
+        _runner_failing_on_create(error).run_batch([mail("m1")])

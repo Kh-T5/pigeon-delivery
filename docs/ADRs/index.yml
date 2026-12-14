@@ -11,3 +11,14 @@ adrs:
     paths:
       - pigeon/gmail/fetch.py
       - pigeon/gmail/actions.py
+  - id: "0002"
+    file: 0002-stop-runs-on-account-errors.md
+    title: Stop runs on Anthropic account errors and report run progress and cost
+    status: accepted
+    date: 2026-12-12
+    amended: []
+    topics: [anthropic, billing, credit, errors, swarm, pipeline, cli, progress, cost, exit-code, dry-run]
+    paths:
+      - pigeon/swarm/run.py
+      - pigeon/pipeline.py
+      - pigeon/cli.py
