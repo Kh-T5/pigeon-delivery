@@ -52,6 +52,8 @@ def evaluate_unsubscribe(
         reasons.append("mailto domain differs from sender")
     if mail.signals.user_has_sent_to_sender:
         reasons.append("user has written to this sender")
+    for account_id in mail.signals.sent_unchecked_accounts:
+        reasons.append(f"sent mail of account {account_id} could not be checked")
     if decision.triage_ad_confidence < threshold:
         reasons.append(
             f"triage confidence {decision.triage_ad_confidence:.2f} < {threshold:g}"

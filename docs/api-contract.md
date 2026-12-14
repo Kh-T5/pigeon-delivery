@@ -37,7 +37,7 @@ Conventions:
   "list_unsubscribe": {"https_url": "https://example.com/u", "mailto": null, "one_click": true},
   "signals": {
     "user_has_sent_to_sender": false, "user_in_to": true, "thread_started_by_user": false,
-    "has_list_unsubscribe": true, "one_click": true
+    "has_list_unsubscribe": true, "one_click": true, "sent_unchecked_accounts": []
   },
   "decision": { "...": "Decision, or null" }
 }
@@ -193,7 +193,7 @@ Errors: `404` unknown mail, `422` `account_id` is not in the registry (`"unknown
 
 ## Answers to the app's open questions
 
-- `MailOut`: yes, the `MailItem` fields without `body` and `native_id`, with `account_id`, plus `decision` (`Decision` object or `null`). It also carries `message_id_header`, `list_unsubscribe` and `signals`; the app may ignore them. `MailDetailOut` adds `body`.
+- `MailOut`: yes, the `MailItem` fields without `body` and `native_id`, with `account_id`, plus `decision` (`Decision` object or `null`). It also carries `message_id_header`, `list_unsubscribe` and `signals`; the app may ignore them. `signals.sent_unchecked_accounts` lists the accounts whose Sent mail could not be checked for this sender during the fetch (empty in the normal case); `user_has_sent_to_sender` is true only when a checked account found mail sent to the sender. `MailDetailOut` adds `body`.
 - `ActionRecord`: fields are `id`, `mail_id`, `account_id`, `action`, `status`, `detail` and `at`. The date is `at`.
 - Dates are ISO 8601 with a timezone (UTC).
 - There is no server-side `needs_reply` filter. The app filters `GET /mails` on `decision.needs_reply`.

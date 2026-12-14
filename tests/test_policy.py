@@ -11,13 +11,16 @@ T = 0.9
 
 
 def make_mail(
-    unsubscribe_info: UnsubscribeInfo | None | str = "default", sent: bool = False
+    unsubscribe_info: UnsubscribeInfo | None | str = "default",
+    sent: bool = False,
+    sent_unchecked_accounts: list[str] | None = None,
 ) -> MailItem:
     """Build a mail with the given unsubscribe info.
 
     Args:
         unsubscribe_info: Unsubscribe info, None for none, or "default" for a one-click https link.
         sent: Whether the user has written to the sender.
+        sent_unchecked_accounts: Ids of accounts whose Sent mail could not be checked.
 
     Returns:
         The mail item.
@@ -41,6 +44,7 @@ def make_mail(
         list_unsubscribe=unsubscribe_info,
         signals=Signals(
             user_has_sent_to_sender=sent,
+            sent_unchecked_accounts=sent_unchecked_accounts or [],
             user_in_to=True,
             thread_started_by_user=False,
             has_list_unsubscribe=unsubscribe_info is not None,
@@ -153,3 +157,45 @@ def test_one_click_passes_even_with_foreign_mailto():
         https_url="https://x.test/u", mailto="mailto:a@other.org", one_click=True
     )
     assert evaluate_unsubscribe(make_mail(info), make_decision(), T) == (UnsubAction.AUTO, [])
+
+
+def test_unchecked_account_blocks_auto_with_reason() -> None:
+    """An account whose Sent mail was not checked forces approval with a clear reason.
+
+    Returns:
+        None.
+    """
+    mail: MailItem = make_mail(sent_unchecked_accounts=["home"])
+    assert evaluate_unsubscribe(mail, make_decision(), T) == (
+        UnsubAction.APPROVAL,
+        ["sent mail of account home could not be checked"],
+    )
+
+
+def test_each_unchecked_account_gets_a_reason() -> None:
+    """Every unchecked account adds its own reason next to the other failing checks.
+
+    Returns:
+        None.
+    """
+    mail: MailItem = make_mail(sent_unchecked_accounts=["home", "work"])
+    action: UnsubAction
+    reasons: list[str]
+    action, reasons = evaluate_unsubscribe(mail, make_decision(verifier=0.8), T)
+    assert action == UnsubAction.APPROVAL
+    assert reasons == [
+        "sent mail of account home could not be checked",
+        "sent mail of account work could not be checked",
+        "verifier confidence 0.80 < 0.9",
+    ]
+
+
+def test_non_candidate_with_unchecked_account_stays_none() -> None:
+    """A mail that is not an ad candidate is unaffected by unchecked accounts.
+
+    Returns:
+        None.
+    """
+    mail: MailItem = make_mail(sent_unchecked_accounts=["home"])
+    decision: Decision = make_decision(category=Category.other, triage=0.1, verifier=0.1)
+    assert evaluate_unsubscribe(mail, decision, T)[0] == UnsubAction.NONE

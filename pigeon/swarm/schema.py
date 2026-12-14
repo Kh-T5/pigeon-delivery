@@ -57,7 +57,21 @@ class UnsubscribeInfo(BaseModel):
 
 
 class Signals(BaseModel):
+    """Facts about a mail that the agents and the unsubscribe gate rely on.
+
+    Attributes:
+        user_has_sent_to_sender: True only when a checked account reported that the user
+            sent mail to the sender.
+        sent_unchecked_accounts: Ids of accounts whose Sent mail could not be checked for
+            this sender. Empty for mails stored before this field existed.
+        user_in_to: Whether the user is a direct recipient.
+        thread_started_by_user: Whether the user started the thread.
+        has_list_unsubscribe: Whether the mail has a List-Unsubscribe header.
+        one_click: Whether the unsubscribe is one-click.
+    """
+
     user_has_sent_to_sender: bool = False
+    sent_unchecked_accounts: list[str] = Field(default_factory=list)
     user_in_to: bool
     thread_started_by_user: bool
     has_list_unsubscribe: bool

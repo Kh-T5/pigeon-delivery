@@ -778,10 +778,10 @@ def test_sent_signal_true_if_any_account_sent(store: Store) -> None:
     assert [mail.signals.user_has_sent_to_sender for mail in mails] == [True, False]
 
 
-def test_sent_signal_fail_safe_on_provider_error(
+def test_sent_lookup_error_marks_account_unchecked(
     store: Store, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A provider that raises makes the signal true and the error is logged.
+    """A provider that raises is logged and listed as unchecked, never as a sent-to hit.
 
     Args:
         store: The store fixture.
@@ -794,12 +794,13 @@ def test_sent_signal_fail_safe_on_provider_error(
     fleet["work"].sent_error = RuntimeError("imap down")
     mails: list[MailItem] = load_mails()[:1]
     fill_sent_signals(mails, fleet)
-    assert mails[0].signals.user_has_sent_to_sender is True
+    assert mails[0].signals.user_has_sent_to_sender is False
+    assert mails[0].signals.sent_unchecked_accounts == ["work"]
     assert "sent lookup failed for account work" in caplog.text
 
 
 def test_failed_fetch_account_is_never_asked_for_sent_signal(store: Store) -> None:
-    """An account whose fetch failed is not queried and its senders count as sent to.
+    """An account whose fetch failed is not queried and is listed as unchecked.
 
     Args:
         store: The store fixture.
@@ -813,14 +814,57 @@ def test_failed_fetch_account_is_never_asked_for_sent_signal(store: Store) -> No
     result: FetchResult = fetch_for_run(fleet, store, Settings(), now=NOW)
     assert "home" in result.errors
     assert fleet["home"].sent_lookups == []
-    assert fleet["work"].sent_lookups == []
-    assert [mail.signals.user_has_sent_to_sender for mail in result.mails] == [True, True]
+    assert len(fleet["work"].sent_lookups) == 2
+    assert [mail.signals.user_has_sent_to_sender for mail in result.mails] == [False, False]
+    assert [mail.signals.sent_unchecked_accounts for mail in result.mails] == [["home"], ["home"]]
+
+
+def test_positive_hit_in_healthy_account_wins_over_unchecked(store: Store) -> None:
+    """A checked account that reports a sent mail clears the unchecked list.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    fleet["home"].fetch_error = RuntimeError("imap down")
+    fleet["work"].mails = load_mails()[:2]
+    fleet["work"].sent_to = {"dana@acme-corp.example.com"}
+    result: FetchResult = fetch_for_run(fleet, store, Settings(), now=NOW)
+    by_sender: dict[str, MailItem] = {mail.from_addr: mail for mail in result.mails}
+    hit: MailItem = by_sender["dana@acme-corp.example.com"]
+    assert hit.signals.user_has_sent_to_sender is True
+    assert hit.signals.sent_unchecked_accounts == []
+    others: list[MailItem] = [mail for mail in result.mails if mail is not hit]
+    assert all(mail.signals.user_has_sent_to_sender is False for mail in others)
+    assert all(mail.signals.sent_unchecked_accounts == ["home"] for mail in others)
+
+
+def test_unavailable_account_is_listed_as_unchecked(store: Store) -> None:
+    """An account that could not be built is listed as unchecked.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fleet: Fleet = Fleet(store)
+    del fleet["home"]
+    fleet["work"].mails = load_mails()[:1]
+    result: FetchResult = fetch_for_run(
+        fleet, store, Settings(), now=NOW, unavailable={"home": "AuthRequired: run auth"}
+    )
+    assert result.mails[0].signals.user_has_sent_to_sender is False
+    assert result.mails[0].signals.sent_unchecked_accounts == ["home"]
 
 
 def test_raising_provider_is_asked_once_across_many_senders(
     store: Store, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A provider that raises is called once; every later sender counts as sent to.
+    """A provider that raises is called once; every later sender lists it as unchecked.
 
     Args:
         store: The store fixture.
@@ -840,7 +884,8 @@ def test_raising_provider_is_asked_once_across_many_senders(
     ]
     fill_sent_signals(mails, fleet)
     assert len(fleet["work"].sent_lookups) == 1
-    assert all(mail.signals.user_has_sent_to_sender for mail in mails)
+    assert all(mail.signals.sent_unchecked_accounts == ["work"] for mail in mails)
+    assert not any(mail.signals.user_has_sent_to_sender for mail in mails)
     assert caplog.text.count("sent lookup failed for account work") == 1
 
 
