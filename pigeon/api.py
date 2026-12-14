@@ -9,13 +9,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from pigeon.accounts.errors import AuthRequired
 from pigeon.accounts.model import Account
+from pigeon.accounts.registry import AccountRegistry, AccountRegistryError
 from pigeon.config import Settings
 from pigeon.pipeline import (
     FetchResult,
@@ -26,10 +29,10 @@ from pigeon.pipeline import (
     run_pipeline,
 )
 from pigeon.providers.base import MailProvider, ProviderSet
+from pigeon.providers.factory import build_provider
 from pigeon.reply import save_draft
 from pigeon.store import ActionRecord, Approval, Store
 from pigeon.swarm.schema import (
-    INTERIM_ACCOUNT_ID,
     Category,
     Decision,
     MailItem,
@@ -417,8 +420,8 @@ def create_app(deps: Deps) -> FastAPI:
 def build_deps(settings: Settings) -> Deps:
     """Build the real dependencies, each created on first use and then cached.
 
-    Until the account registry exists, a single Gmail account with the id
-    `INTERIM_ACCOUNT_ID` is served.
+    The account registry is re-read on every `accounts()` call. Providers are cached per
+    account id.
 
     Args:
         settings: Runtime settings.
@@ -429,6 +432,9 @@ def build_deps(settings: Settings) -> Deps:
     store: Store = Store(settings.db_path)
     lock: threading.RLock = threading.RLock()
     cache: dict[str, Any] = {}
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    provider_cache: dict[str, MailProvider] = {}
+    http: httpx.Client = httpx.Client()
 
     def once(key: str, make: Callable[[], Any]) -> Any:
         """Create a value on first use and return the cached one afterwards.
@@ -445,58 +451,52 @@ def build_deps(settings: Settings) -> Deps:
                 cache[key] = make()
             return cache[key]
 
-    def provider() -> MailProvider:
-        """Return the Gmail provider of the interim account.
+    def accounts() -> list[Account]:
+        """Return the registered accounts, re-reading the registry on every call.
 
         Returns:
-            The cached provider.
+            The accounts.
 
         Raises:
-            HTTPException: 503 when Gmail is not authorized.
+            HTTPException: 503 when the registry file is invalid.
         """
+        try:
+            return registry.load()
+        except AccountRegistryError as error:
+            raise HTTPException(503, str(error)) from error
 
-        def make() -> MailProvider:
-            """Authorize Gmail, resolve the address and build the provider.
+    def cached_provider(account: Account) -> MailProvider:
+        """Build the provider of an account on first use and return the cached one after.
 
-            Returns:
-                The provider.
-
-            Raises:
-                HTTPException: 503 when Gmail is not authorized.
-            """
-            import httpx
-
-            from pigeon.gmail.auth import AuthRequired, get_service
-            from pigeon.providers.gmail import GmailProvider
-
-            try:
-                service: Any = get_service(settings)
-            except AuthRequired as error:
-                raise HTTPException(503, str(error)) from error
-            address: str = settings.user_email
-            if not address:
-                profile: dict[str, Any] = service.users().getProfile(userId="me").execute()
-                address = profile["emailAddress"]
-            account: Account = Account(id=INTERIM_ACCOUNT_ID, provider="gmail", address=address)
-            return GmailProvider(account, service, store, httpx.Client(), settings.body_limit)
-
-        return once("provider", make)
-
-    def accounts() -> list[Account]:
-        """Return the registered accounts.
+        Args:
+            account: The registered account.
 
         Returns:
-            The interim Gmail account.
+            The provider.
+
+        Raises:
+            AuthRequired: When the account has no authorization.
         """
-        return [provider().account]
+        with lock:
+            if account.id not in provider_cache:
+                provider_cache[account.id] = build_provider(account, settings, store, http)
+            return provider_cache[account.id]
 
     def providers() -> tuple[ProviderSet, dict[str, str]]:
         """Return the available providers and the unavailable ones with their reason.
 
         Returns:
-            The interim provider and an empty error map.
+            The providers by account id, and the `<ExceptionName>: <message>` reasons by
+            account id for the accounts that could not be built.
         """
-        return {INTERIM_ACCOUNT_ID: provider()}, {}
+        available: ProviderSet = {}
+        unavailable: dict[str, str] = {}
+        for account in accounts():
+            try:
+                available[account.id] = cached_provider(account)
+            except Exception as error:  # noqa: BLE001
+                unavailable[account.id] = f"{type(error).__name__}: {error}"
+        return available, unavailable
 
     def provider_for(account_id: str) -> MailProvider:
         """Return the provider of an account.
@@ -510,9 +510,13 @@ def build_deps(settings: Settings) -> Deps:
         Raises:
             HTTPException: 404 for an unknown account, 503 when not authorized.
         """
-        if account_id != INTERIM_ACCOUNT_ID:
-            raise HTTPException(404, f"account {account_id} not found")
-        return provider()
+        for account in accounts():
+            if account.id == account_id:
+                try:
+                    return cached_provider(account)
+                except AuthRequired as error:
+                    raise HTTPException(503, str(error)) from error
+        raise HTTPException(404, f"unknown account {account_id}")
 
     def ids() -> Any:
         """Load the provisioned agent ids.

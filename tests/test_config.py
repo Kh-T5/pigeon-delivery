@@ -29,3 +29,10 @@ def test_settings_reads_accounts_path_and_tokens_dir(monkeypatch: pytest.MonkeyP
     settings = Settings.from_env()
     assert settings.accounts_path == Path("/tmp/x/accounts.json")
     assert settings.tokens_dir == Path("/tmp/x/tokens")
+
+
+def test_settings_no_longer_has_token_path_or_user_email() -> None:
+    """The single-account settings are gone."""
+    settings = Settings()
+    assert not hasattr(settings, "token_path")
+    assert not hasattr(settings, "user_email")

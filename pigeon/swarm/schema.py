@@ -8,12 +8,6 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 ACCOUNT_ID_PATTERN: str = r"^[a-z0-9][a-z0-9-]{0,31}$"
 
-INTERIM_ACCOUNT_ID: str = "gmail"
-"""Account id used by the single-account code paths until multi-account wiring lands.
-
-This constant is removed by T9.
-"""
-
 
 def make_mail_id(account_id: str, native_id: str) -> str:
     """Build the account-scoped mail id.

@@ -28,7 +28,6 @@ class Settings:
     Attributes:
         db_path: SQLite database holding mails, decisions, runs and approvals.
         ids_path: JSON file with the Managed Agents IDs written by `pigeon provision`.
-        token_path: Gmail OAuth token file (written with mode 0600).
         credentials_path: Google OAuth client secrets file.
         lookback_hours: Inbox window, in hours, for runs after the first live run.
         backfill_max: Maximum mails fetched on a backfill and in the undecided retry list.
@@ -38,14 +37,12 @@ class Settings:
         session_budget_cents: Cost cap for one Managed Agents session, in cents.
         accounts_path: Account registry JSON file (no secrets).
         tokens_dir: Directory of per-account Gmail OAuth token files.
-        user_email: Mailbox address; resolved from Gmail when empty.
         dry_run_dir: Directory holding one SQLite snapshot per dry run.
         dry_run_keep: Number of newest dry-run snapshots kept; older ones are deleted.
     """
 
     db_path: Path = Path("pigeon.db")
     ids_path: Path = Path(".pigeon_ids.json")
-    token_path: Path = Path("token.json")
     credentials_path: Path = Path("credentials.json")
     lookback_hours: int = 24
     backfill_max: int = 200
@@ -55,7 +52,6 @@ class Settings:
     session_budget_cents: int = 300
     accounts_path: Path = Path("accounts.json")
     tokens_dir: Path = Path("tokens")
-    user_email: str = ""
     dry_run_dir: Path = Path("dry_runs")
     dry_run_keep: int = 20
 

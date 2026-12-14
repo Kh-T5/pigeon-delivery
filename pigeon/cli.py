@@ -3,24 +3,81 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import imaplib
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
+
+from pigeon.accounts.errors import AuthRequired
+from pigeon.accounts.model import Account, ImapSettings
+from pigeon.accounts.registry import AccountRegistry, AccountRegistryError
+from pigeon.accounts.secrets import delete_imap_password, set_imap_password
 from pigeon.config import Settings
+from pigeon.gmail.auth import fetch_profile_address, get_service
 from pigeon.pipeline import FetchResult, RunSummary
-from pigeon.providers.base import MailProvider
+from pigeon.providers.base import MailProvider, ProviderSet
+from pigeon.providers.factory import build_provider, build_providers, gmail_token_path
+from pigeon.providers.imap import open_imap
 from pigeon.store import Approval, Store
-from pigeon.swarm.schema import MailItem
+from pigeon.swarm.schema import ACCOUNT_ID_PATTERN, MailItem
 
 if TYPE_CHECKING:
     from pigeon.agents.provision import PigeonIds
-    from pigeon.providers.gmail import GmailProvider
     from pigeon.swarm.run import SwarmRunner
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+
+NO_ACCOUNTS_MESSAGE = "No accounts: run `pigeon accounts add` first."
+
+
+def _add_accounts_parser(subparsers: Any) -> None:
+    """Add the `accounts` command and its subcommands to the parser.
+
+    Args:
+        subparsers: The subparser collection of the main parser.
+
+    Returns:
+        None.
+    """
+    accounts_parser: argparse.ArgumentParser = subparsers.add_parser(
+        "accounts", help="manage the mail accounts"
+    )
+    accounts_commands: Any = accounts_parser.add_subparsers(dest="accounts_command", required=True)
+    accounts_commands.add_parser("list", help="list the registered accounts")
+    add_parser: argparse.ArgumentParser = accounts_commands.add_parser(
+        "add", help="register and authorize an account"
+    )
+    provider_commands: Any = add_parser.add_subparsers(dest="provider", required=True)
+    gmail_parser: argparse.ArgumentParser = provider_commands.add_parser(
+        "gmail", help="add a Gmail account through the browser sign-in"
+    )
+    gmail_parser.add_argument("id")
+    gmail_parser.add_argument("--name", default="")
+    imap_parser: argparse.ArgumentParser = provider_commands.add_parser(
+        "imap", help="add an IMAP/SMTP account with a password"
+    )
+    imap_parser.add_argument("id")
+    imap_parser.add_argument("--address", required=True)
+    imap_parser.add_argument("--imap-host", required=True)
+    imap_parser.add_argument("--imap-port", type=int, default=993)
+    imap_parser.add_argument("--smtp-host", required=True)
+    imap_parser.add_argument("--smtp-port", type=int, default=587)
+    imap_parser.add_argument("--username")
+    imap_parser.add_argument("--name", default="")
+    auth_parser: argparse.ArgumentParser = accounts_commands.add_parser(
+        "auth", help="authorize an account again"
+    )
+    auth_parser.add_argument("id")
+    remove_parser: argparse.ArgumentParser = accounts_commands.add_parser(
+        "remove", help="unregister an account and delete its credentials"
+    )
+    remove_parser.add_argument("id")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -33,7 +90,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="pigeon", description="Gmail triage with a Claude swarm"
     )
     subparsers: Any = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("auth", help="authorize Gmail access")
+    _add_accounts_parser(subparsers)
     subparsers.add_parser(
         "provision", help="create the Managed Agents environment, skills and agents"
     )
@@ -59,36 +116,234 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _interim_provider(settings: Settings, store: Store) -> GmailProvider:
-    """Build the Gmail provider of the single interim account.
+def _check_account_id(account_id: str) -> None:
+    """Exit with a message when an account id is malformed.
 
-    Until the account registry exists, the one Gmail account is served under the id
-    `INTERIM_ACCOUNT_ID`. Its address comes from the settings, or from the Gmail profile.
+    Args:
+        account_id: Identifier typed by the user.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message when the id does not match the allowed pattern.
+    """
+    if not re.fullmatch(ACCOUNT_ID_PATTERN, account_id):
+        sys.exit(f"invalid account id {account_id!r}: use lowercase letters, digits and dashes")
+
+
+def _require_account(registry: AccountRegistry, account_id: str) -> Account:
+    """Find a registered account or exit.
+
+    Args:
+        registry: The account registry.
+        account_id: Identifier typed by the user.
+
+    Returns:
+        The account.
+
+    Raises:
+        SystemExit: With a message when the account is unknown.
+    """
+    account: Account | None = registry.get(account_id)
+    if account is None:
+        sys.exit(f"unknown account {account_id}")
+    return account
+
+
+def _authorize_gmail(settings: Settings, account_id: str) -> str:
+    """Run the interactive Gmail sign-in of an account and read its address.
 
     Args:
         settings: Runtime settings.
-        store: Store used by the provider for the sent cache and the action log.
+        account_id: Account identifier, which names the token file.
 
     Returns:
-        The provider.
+        The mailbox address of the signed-in profile.
+    """
+    service: Any = get_service(
+        settings.credentials_path,
+        gmail_token_path(settings, account_id),
+        account_id,
+        interactive=True,
+    )
+    return fetch_profile_address(service)
+
+
+def _check_imap_password(account: Account) -> str:
+    """Ask for the IMAP password of an account and check that the login works.
+
+    Args:
+        account: Account with IMAP settings.
+
+    Returns:
+        The password.
 
     Raises:
-        AuthRequired: When Gmail is not authorized.
+        SystemExit: With a message when the login is rejected.
     """
-    import httpx
+    password: str = getpass.getpass(f"IMAP password for {account.address}: ")
+    try:
+        open_imap(account, password).logout()
+    except (imaplib.IMAP4.error, OSError) as error:
+        sys.exit(f"IMAP login failed: {error}")
+    return password
 
-    from pigeon.accounts.model import Account
-    from pigeon.gmail.auth import get_service
-    from pigeon.providers.gmail import GmailProvider
-    from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
 
-    service: Any = get_service(settings)
-    address: str = settings.user_email
-    if not address:
-        profile: dict[str, Any] = service.users().getProfile(userId="me").execute()
-        address = profile["emailAddress"]
-    account: Account = Account(id=INTERIM_ACCOUNT_ID, provider="gmail", address=address)
-    return GmailProvider(account, service, store, httpx.Client(), settings.body_limit)
+def _accounts_list(registry: AccountRegistry) -> None:
+    """Print one line per registered account.
+
+    Args:
+        registry: The account registry.
+
+    Returns:
+        None.
+    """
+    accounts: list[Account] = registry.load()
+    if not accounts:
+        print(NO_ACCOUNTS_MESSAGE)
+    for account in accounts:
+        print(f"{account.id}  {account.provider}  {account.address}  {account.display_name}")
+
+
+def _accounts_add_gmail(args: argparse.Namespace, settings: Settings) -> None:
+    """Sign in a Gmail account and register it under the address of its profile.
+
+    On a registry error the new token file is deleted.
+
+    Args:
+        args: Parsed arguments (`id`, `name`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message when the id is invalid or taken, or the registry
+            refuses the account.
+    """
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    _check_account_id(args.id)
+    if registry.get(args.id) is not None:
+        sys.exit(f"duplicate account id: {args.id}")
+    address: str = _authorize_gmail(settings, args.id)
+    account: Account = Account(
+        id=args.id, provider="gmail", address=address, display_name=args.name
+    )
+    try:
+        registry.add(account)
+    except AccountRegistryError as error:
+        gmail_token_path(settings, args.id).unlink(missing_ok=True)
+        sys.exit(str(error))
+    print(f"Added gmail account {account.id} ({account.address})")
+
+
+def _accounts_add_imap(args: argparse.Namespace, settings: Settings) -> None:
+    """Check the login of an IMAP account, store its password and register it.
+
+    Args:
+        args: Parsed arguments (`id`, `address`, hosts, ports, `username`, `name`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message when the id is invalid or taken, the login fails, or the
+            registry refuses the account.
+    """
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    _check_account_id(args.id)
+    if registry.get(args.id) is not None:
+        sys.exit(f"duplicate account id: {args.id}")
+    account: Account = Account(
+        id=args.id,
+        provider="imap",
+        address=args.address,
+        display_name=args.name,
+        imap=ImapSettings(
+            imap_host=args.imap_host,
+            imap_port=args.imap_port,
+            smtp_host=args.smtp_host,
+            smtp_port=args.smtp_port,
+            username=args.username or args.address,
+        ),
+    )
+    password: str = _check_imap_password(account)
+    try:
+        registry.add(account)
+    except AccountRegistryError as error:
+        sys.exit(str(error))
+    set_imap_password(account.id, password)
+    print(f"Added imap account {account.id} ({account.address})")
+
+
+def _accounts_auth(args: argparse.Namespace, settings: Settings) -> None:
+    """Authorize a registered account again.
+
+    Args:
+        args: Parsed arguments (`id`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message when the account is unknown or the IMAP login fails.
+    """
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    account: Account = _require_account(registry, args.id)
+    if account.provider == "gmail":
+        _authorize_gmail(settings, account.id)
+    else:
+        set_imap_password(account.id, _check_imap_password(account))
+    print(f"Authorized account {account.id}")
+
+
+def _accounts_remove(args: argparse.Namespace, settings: Settings) -> None:
+    """Unregister an account and delete its credentials. Stored mails stay.
+
+    Args:
+        args: Parsed arguments (`id`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With a message when the account is unknown.
+    """
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    _require_account(registry, args.id)
+    account: Account = registry.remove(args.id)
+    if account.provider == "gmail":
+        gmail_token_path(settings, account.id).unlink(missing_ok=True)
+    else:
+        delete_imap_password(account.id)
+    print(f"Removed account {account.id}; its stored mails are kept")
+
+
+def _cmd_accounts(args: argparse.Namespace, settings: Settings) -> None:
+    """Run one of the `accounts` subcommands.
+
+    Args:
+        args: Parsed arguments (`accounts_command`, and `provider` for `add`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+    """
+    match args.accounts_command:
+        case "list":
+            _accounts_list(AccountRegistry(settings.accounts_path))
+        case "add" if args.provider == "gmail":
+            _accounts_add_gmail(args, settings)
+        case "add":
+            _accounts_add_imap(args, settings)
+        case "auth":
+            _accounts_auth(args, settings)
+        case "remove":
+            _accounts_remove(args, settings)
 
 
 def _swarm(settings: Settings) -> SwarmRunner:
@@ -181,7 +436,6 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
             already in progress.
     """
     from pigeon.pipeline import RunInProgress, fetch_for_run, run_pipeline
-    from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
 
     _configure_progress_logging()
 
@@ -203,9 +457,13 @@ def _cmd_run(args: argparse.Namespace, settings: Settings) -> None:
     store: Store = Store(settings.db_path)
     if store.has_running_run():
         sys.exit("run already in progress")
-    provider: GmailProvider = _interim_provider(settings, store)
-    providers: dict[str, MailProvider] = {INTERIM_ACCOUNT_ID: provider}
-    fetch: FetchResult = fetch_for_run(providers, store, settings)
+    accounts: list[Account] = AccountRegistry(settings.accounts_path).load()
+    if not accounts:
+        sys.exit(NO_ACCOUNTS_MESSAGE)
+    providers: ProviderSet
+    errors: dict[str, str]
+    providers, errors = build_providers(accounts, settings, store, httpx.Client())
+    fetch: FetchResult = fetch_for_run(providers, store, settings, unavailable=errors)
     try:
         summary: RunSummary = run_pipeline(
             settings=settings,
@@ -253,12 +511,12 @@ def _cmd_approve(
         parser.error("approve needs --list, or an ID with --yes or --no")
 
     from pigeon.pipeline import resolve_approval
-    from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
 
-    interim_provider: GmailProvider = _interim_provider(settings, store)
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    http: httpx.Client = httpx.Client()
 
     def provider_for(account_id: str) -> MailProvider:
-        """Return the interim provider.
+        """Build the provider of an account.
 
         Args:
             account_id: Account identifier.
@@ -267,11 +525,13 @@ def _cmd_approve(
             The provider.
 
         Raises:
-            KeyError: When the account is unknown.
+            KeyError: When the account is not registered.
+            AuthRequired: When the account has no authorization.
         """
-        if account_id != INTERIM_ACCOUNT_ID:
-            raise KeyError(f"account {account_id} not found")
-        return interim_provider
+        account: Account | None = registry.get(account_id)
+        if account is None:
+            raise KeyError(f"unknown account {account_id}")
+        return build_provider(account, settings, store, http)
 
     try:
         result: Approval = resolve_approval(store, provider_for, args.id, args.yes)
@@ -307,17 +567,16 @@ def main(argv: list[str] | None = None) -> None:
         None.
 
     Raises:
-        SystemExit: With the message of an `AuthRequired` error, or the exit code of the
+        SystemExit: With the message of an `AuthRequired` or registry error, or the exit code of the
             command.
     """
     parser: argparse.ArgumentParser = _parser()
     args: argparse.Namespace = parser.parse_args(argv)
     settings: Settings = Settings.from_env()
-    from pigeon.gmail.auth import AuthRequired
 
     try:
         _dispatch(args, settings, parser)
-    except AuthRequired as error:
+    except (AuthRequired, AccountRegistryError) as error:
         sys.exit(str(error))
 
 
@@ -335,11 +594,8 @@ def _dispatch(
         None.
     """
     match args.command:
-        case "auth":
-            from pigeon.gmail.auth import get_service
-
-            get_service(settings, interactive=True)
-            print(f"Authorized; token saved to {settings.token_path}")
+        case "accounts":
+            _cmd_accounts(args, settings)
         case "provision":
             import anthropic
 

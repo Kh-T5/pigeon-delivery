@@ -1117,7 +1117,7 @@ def test_cli_run_refuses_when_run_in_progress(
     Store(db).start_run(dry_run=False)
     monkeypatch.setenv("PIGEON_DB_PATH", str(db))
     monkeypatch.setattr(
-        "pigeon.cli._interim_provider", lambda s: pytest.fail("must not touch Gmail")
+        "pigeon.cli.build_providers", lambda *args: pytest.fail("must not touch Gmail")
     )
     with pytest.raises(SystemExit) as exc:
         main(["run"])
