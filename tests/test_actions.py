@@ -102,7 +102,7 @@ def test_ensure_labels_creates_only_missing_and_caches(store):
 def test_flag_important_adds_label_and_star(store):
     svc = FakeGmail()
     a = make_actions(store, svc)
-    assert a.flag_important("m1") is True
+    assert a.flag_important(make_mail()) is True
     kw = svc.named("messages.modify")[0]
     assert kw["id"] == "m1"
     assert kw["body"]["addLabelIds"] == ["id-Pigeon/Important", "STARRED"]
@@ -113,7 +113,7 @@ def test_flag_important_adds_label_and_star(store):
 def test_label_category(store):
     svc = FakeGmail()
     a = make_actions(store, svc)
-    assert a.label_category("m1", Category.ad) is True
+    assert a.label_category(make_mail(), Category.ad) is True
     assert svc.named("messages.modify")[0]["body"]["addLabelIds"] == ["id-Pigeon/Ad"]
 
 
@@ -224,7 +224,7 @@ def test_unsubscribe_without_header_skipped(store):
 def test_trash_http_error_logged_failed(store):
     svc = FakeGmail(fail={"messages.trash": 404})
     a = make_actions(store, svc)
-    assert a.trash("m1") is False
+    assert a.trash(make_mail()) is False
     rec = last_action(store)
     assert (rec.action, rec.status) == ("trash", "failed")
     assert "404" in rec.detail
@@ -232,8 +232,23 @@ def test_trash_http_error_logged_failed(store):
 
 def test_trash_ok(store):
     svc = FakeGmail()
-    assert make_actions(store, svc).trash("m1") is True
+    assert make_actions(store, svc).trash(make_mail()) is True
     assert svc.named("messages.trash")[0]["id"] == "m1"
+
+
+def test_trash_calls_gmail_with_native_id(store: Store) -> None:
+    """Trashing a scoped mail calls Gmail with the native id and logs the scoped id.
+
+    Args:
+        store: Store that receives the action log.
+
+    Returns:
+        None.
+    """
+    svc = FakeGmail()
+    assert make_actions(store, svc).trash(make_mail("work:m1")) is True
+    assert svc.named("messages.trash")[0]["id"] == "m1"
+    assert last_action(store).mail_id == "work:m1"
 
 
 def test_create_draft_threads_reply(store):
@@ -324,10 +339,10 @@ def test_gmail_calls_serialized(store):
     lock = threading.RLock()
     http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
     a = GmailActions(svc, store, http, lock=lock)
-    f = GmailFetcher(svc, store, "me@x.com", 2000, lock=lock)
+    f = GmailFetcher(svc, store, "work", "me@x.com", 2000, lock=lock)
     a.ensure_labels()
-    jobs = [lambda i=i: a.trash(f"m{i}") for i in range(8)]
-    jobs += [lambda i=i: a.label_category(f"m{i}", Category.ad) for i in range(8)]
+    jobs = [lambda i=i: a.trash(make_mail(f"work:m{i}")) for i in range(8)]
+    jobs += [lambda i=i: a.label_category(make_mail(f"work:m{i}"), Category.ad) for i in range(8)]
     jobs += [lambda i=i: f.has_sent_to(f"x{i}@y.com") for i in range(8)]
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(lambda job: job(), jobs))

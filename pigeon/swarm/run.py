@@ -91,6 +91,7 @@ def build_batch_message(mails: list[MailItem], today: date) -> str:
     items = [
         {
             "id": m.id,
+            "account": m.account_id,
             "from_name": m.from_name,
             "from_addr": m.from_addr,
             "to": m.to,

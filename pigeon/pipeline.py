@@ -430,9 +430,9 @@ def _apply(
     if decision.flag_today:
         summary.flagged += 1
     if actions:
-        actions.label_category(mail.id, decision.category)
+        actions.label_category(mail, decision.category)
         if decision.flag_today:
-            actions.flag_important(mail.id)
+            actions.flag_important(mail)
     else:
         plan("label_category")
         if decision.flag_today:
@@ -471,7 +471,7 @@ def resolve_approval(
             if mail is None:
                 ok = False
             elif approval.kind == "delete":
-                ok = actions.trash(mail.id)
+                ok = actions.trash(mail)
             else:
                 ok = actions.unsubscribe(mail, allow_get=True)
         finally:  # never leave a claimed approval stuck in "approved"

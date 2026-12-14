@@ -15,7 +15,7 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
 
 from pigeon.store import Store
-from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo
+from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo, make_mail_id
 
 _SAFE_ADDR = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
 GMAIL_REQUEST_RETRIES: int = 6
@@ -125,14 +125,27 @@ def _parse_date(h: dict[str, str], raw: dict) -> datetime:
         return datetime.fromtimestamp(int(raw.get("internalDate", 0)) / 1000, tz=UTC)
 
 
-def parse_message(raw: dict, user_email: str, body_limit: int) -> MailItem:
+def parse_message(raw: dict, account_id: str, user_email: str, body_limit: int) -> MailItem:
+    """Convert a raw Gmail message into an account-scoped mail item.
+
+    Args:
+        raw: Gmail API message resource in `full` format.
+        account_id: Id of the account that owns the message.
+        user_email: Address of the mailbox owner, compared case-insensitively.
+        body_limit: Maximum number of body characters kept.
+
+    Returns:
+        The parsed mail item.
+    """
     payload = raw.get("payload", {})
     h = _headers(payload)
     name, addr = normalize_addr(h.get("from", ""))
     to = _addr_list(h.get("to"))
     unsub = parse_list_unsubscribe(h.get("list-unsubscribe"), h.get("list-unsubscribe-post"))
     return MailItem(
-        id=raw["id"],
+        id=make_mail_id(account_id, raw["id"]),
+        account_id=account_id,
+        native_id=raw["id"],
         thread_id=raw.get("threadId", raw["id"]),
         from_name=name,
         from_addr=addr,
@@ -162,13 +175,20 @@ class GmailFetcher:
     """
 
     def __init__(
-        self, service: Any, store: Store, user_email: str, body_limit: int, lock: Any = None
+        self,
+        service: Any,
+        store: Store,
+        account_id: str,
+        user_email: str,
+        body_limit: int,
+        lock: Any = None,
     ) -> None:
         """Store the Gmail service and the settings used to fetch mail.
 
         Args:
             service: Authorized Gmail API service object.
             store: Store that holds the persistent sent cache.
+            account_id: Id of the account whose mail is fetched.
             user_email: Address of the mailbox owner, compared case-insensitively.
             body_limit: Maximum number of body characters kept per mail.
             lock: Lock shared with the other Gmail client on the same service. A new
@@ -176,6 +196,7 @@ class GmailFetcher:
         """
         self.service = service
         self.store = store
+        self.account_id = account_id
         self.user_email = user_email.lower()
         self.body_limit = body_limit
         self._lock: Any = lock if lock is not None else threading.RLock()
@@ -316,8 +337,8 @@ class GmailFetcher:
                 raw = self._execute(
                     self.service.users().messages().get(userId="me", id=message_id, format="full")
                 )
-                item = parse_message(raw, self.user_email, self.body_limit)
-                if item.id == item.thread_id:
+                item = parse_message(raw, self.account_id, self.user_email, self.body_limit)
+                if item.native_id == item.thread_id:
                     started_by_user = item.from_addr == self.user_email
                 else:
                     started_by_user = self._thread_started_by_user(item.thread_id)

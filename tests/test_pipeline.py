@@ -34,18 +34,18 @@ def dec(mail_id, category, priority=10, flag=False, ad=0.0, ver=None, delete=Non
 
 
 CANNED = {
-    "m01": dec("m01", Category.work, 90, True),
-    "m02": dec("m02", Category.work, 85, True),
-    "m03": dec("m03", Category.personal, 60),
-    "m04": dec("m04", Category.transactional),
-    "m05": dec("m05", Category.transactional),
-    "m06": dec("m06", Category.notification, delete="stale build notification"),
-    "m07": dec("m07", Category.notification),
-    "m08": dec("m08", Category.newsletter, ad=0.1),
-    "m09": dec("m09", Category.ad, ad=0.97, ver=0.95),
-    "m10": dec("m10", Category.ad, ad=0.97, ver=0.95),
-    "m11": dec("m11", Category.ad, ad=0.97, ver=0.95),
-    "m12": dec("m12", Category.ad, ad=0.97, ver=0.95),
+    "work:m01": dec("work:m01", Category.work, 90, True),
+    "work:m02": dec("work:m02", Category.work, 85, True),
+    "work:m03": dec("work:m03", Category.personal, 60),
+    "work:m04": dec("work:m04", Category.transactional),
+    "work:m05": dec("work:m05", Category.transactional),
+    "work:m06": dec("work:m06", Category.notification, delete="stale build notification"),
+    "home:m07": dec("home:m07", Category.notification),
+    "home:m08": dec("home:m08", Category.newsletter, ad=0.1),
+    "home:m09": dec("home:m09", Category.ad, ad=0.97, ver=0.95),
+    "home:m10": dec("home:m10", Category.ad, ad=0.97, ver=0.95),
+    "home:m11": dec("home:m11", Category.ad, ad=0.97, ver=0.95),
+    "home:m12": dec("home:m12", Category.ad, ad=0.97, ver=0.95),
 }
 
 
@@ -79,12 +79,29 @@ class FakeActions:
     def ensure_labels(self):
         self.calls.append(("ensure_labels",))
 
-    def label_category(self, mail_id, category):
-        self.calls.append(("label", mail_id))
+    def label_category(self, mail: MailItem, category: Category) -> bool:
+        """Record a label call.
+
+        Args:
+            mail: Mail being labelled.
+            category: Category label requested.
+
+        Returns:
+            Always True.
+        """
+        self.calls.append(("label", mail.id))
         return True
 
-    def flag_important(self, mail_id):
-        self.calls.append(("flag", mail_id))
+    def flag_important(self, mail: MailItem) -> bool:
+        """Record a flag call.
+
+        Args:
+            mail: Mail being flagged.
+
+        Returns:
+            Always True.
+        """
+        self.calls.append(("flag", mail.id))
         return True
 
     def unsubscribe(self, mail, allow_get=False):
@@ -92,8 +109,16 @@ class FakeActions:
         self.store.mark_unsubscribed(mail.from_addr)
         return True
 
-    def trash(self, mail_id):
-        self.calls.append(("trash", mail_id))
+    def trash(self, mail: MailItem) -> bool:
+        """Record a trash call.
+
+        Args:
+            mail: Mail being trashed.
+
+        Returns:
+            The configured trash outcome.
+        """
+        self.calls.append(("trash", mail.id))
         return self.trash_ok
 
 
@@ -146,17 +171,17 @@ def test_dry_run_leaves_real_store_untouched(store: Store, tmp_path: Path) -> No
     assert store.latest_run() is None
     assert store.list_approvals() == []
     assert store.list_actions() == []
-    assert not store.is_decided("m01")
+    assert not store.is_decided("work:m01")
     dry_path = Path(s.dry_run_store)
     assert dry_path.is_file() and dry_path.parent == tmp_path / "dry_runs"
     dry = Store(dry_path)
     assert kinds(dry) == [
-        ("m06", "delete"),
-        ("m11", "unsubscribe"),
-        ("m12", "unsubscribe"),
+        ("home:m11", "unsubscribe"),
+        ("home:m12", "unsubscribe"),
+        ("work:m06", "delete"),
     ]
     planned = [a for a in dry.list_actions() if a.detail == "dry-run: unsubscribe"]
-    assert {a.mail_id for a in planned} == {"m09", "m10"}
+    assert {a.mail_id for a in planned} == {"home:m09", "home:m10"}
     assert dry.latest_run().status == "ok"
 
 
@@ -193,14 +218,18 @@ def test_live_run_flags_and_auto_unsubscribes_only_gated(store):
         dry_run=False,
     )
     assert actions.calls[0] == ("ensure_labels",)
-    assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["m09", "m10"]
-    assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["m01", "m02"]
+    assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["home:m09", "home:m10"]
+    assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["work:m01", "work:m02"]
     assert sum(c[0] == "label" for c in actions.calls) == 12
     assert s.auto_unsubscribed == 2 and s.approvals_added == 3
-    assert kinds(store) == [("m06", "delete"), ("m11", "unsubscribe"), ("m12", "unsubscribe")]
+    assert kinds(store) == [
+        ("home:m11", "unsubscribe"),
+        ("home:m12", "unsubscribe"),
+        ("work:m06", "delete"),
+    ]
     reasons = {a.mail_id: a.reasons for a in store.list_approvals()}
-    assert "user has written to this sender" in reasons["m12"]
-    assert reasons["m06"] == ["stale build notification"]
+    assert "user has written to this sender" in reasons["home:m12"]
+    assert reasons["work:m06"] == ["stale build notification"]
 
 
 def test_rerun_is_idempotent(store):
@@ -231,8 +260,8 @@ def test_auto_with_already_unsubscribed_sender_is_skipped(store):
         actions=actions,
         dry_run=False,
     )
-    assert [c[1] for c in actions.calls if c[0] == "unsub"] == ["m10"]
-    assert any(a.mail_id == "m09" and a.status == "skipped" for a in store.list_actions())
+    assert [c[1] for c in actions.calls if c[0] == "unsub"] == ["home:m10"]
+    assert any(a.mail_id == "home:m09" and a.status == "skipped" for a in store.list_actions())
 
 
 def test_undecided_mails_get_no_actions(store):
@@ -240,14 +269,14 @@ def test_undecided_mails_get_no_actions(store):
     s = run_pipeline(
         settings=Settings(),
         mails=load_mails(),
-        swarm=FakeSwarm(skip={"m01", "m09"}),
+        swarm=FakeSwarm(skip={"work:m01", "home:m09"}),
         store=store,
         actions=actions,
         dry_run=False,
     )
     assert s.undecided == 2 and s.processed == 10
-    assert not [c for c in actions.calls if len(c) > 1 and c[1] in {"m01", "m09"}]
-    assert not store.is_decided("m01")
+    assert not [c for c in actions.calls if len(c) > 1 and c[1] in {"work:m01", "home:m09"}]
+    assert not store.is_decided("work:m01")
 
 
 def test_failed_batch_is_marked_undecided_and_run_is_partial(store, tmp_path):
@@ -264,7 +293,7 @@ def test_failed_batch_is_marked_undecided_and_run_is_partial(store, tmp_path):
     assert s.undecided == 6 and s.processed == 6
     dry = Store(Path(s.dry_run_store))
     assert dry.latest_run().status == "partial"
-    assert dry.get_mail("m01") is not None and not dry.is_decided("m01")
+    assert dry.get_mail("work:m01") is not None and not dry.is_decided("work:m01")
 
 
 def _pending(store, mail_id, kind):
@@ -275,9 +304,9 @@ def test_approve_delete_trashes_and_marks_done(store):
     for m in load_mails():
         store.upsert_mail(m)
     actions = FakeActions(store)
-    aid = _pending(store, "m06", "delete")
+    aid = _pending(store, "work:m06", "delete")
     a = resolve_approval(store, actions, aid, True)
-    assert a.status == "done" and ("trash", "m06") in actions.calls
+    assert a.status == "done" and ("trash", "work:m06") in actions.calls
     with pytest.raises(ValueError):
         resolve_approval(store, actions, aid, True)
 
@@ -286,8 +315,8 @@ def test_approve_unsubscribe_allows_get(store):
     for m in load_mails():
         store.upsert_mail(m)
     actions = FakeActions(store)
-    a = resolve_approval(store, actions, _pending(store, "m11", "unsubscribe"), True)
-    assert a.status == "done" and ("unsub", "m11", True) in actions.calls
+    a = resolve_approval(store, actions, _pending(store, "home:m11", "unsubscribe"), True)
+    assert a.status == "done" and ("unsub", "home:m11", True) in actions.calls
 
 
 def test_approval_on_missing_mail_marks_failed(store):
@@ -295,7 +324,7 @@ def test_approval_on_missing_mail_marks_failed(store):
     for m in load_mails():
         store.upsert_mail(m)
     assert (
-        resolve_approval(store, actions, _pending(store, "m06", "delete"), True).status == "failed"
+        resolve_approval(store, actions, _pending(store, "work:m06", "delete"), True).status == "failed"
     )
     aid = _pending(store, "ghost", "delete")
     assert resolve_approval(store, actions, aid, True).status == "failed"
@@ -303,7 +332,7 @@ def test_approval_on_missing_mail_marks_failed(store):
 
 def test_reject_marks_rejected(store):
     actions = FakeActions(store)
-    aid = _pending(store, "m06", "delete")
+    aid = _pending(store, "work:m06", "delete")
     assert resolve_approval(store, actions, aid, False).status == "rejected"
     assert actions.calls == []
 
@@ -350,10 +379,14 @@ def _dry_then_live(store, tmp_path):
 def test_dry_run_then_live_applies_actions(store, tmp_path):
     swarm, actions, live = _dry_then_live(store, tmp_path)
     assert len(swarm.calls) == 2
-    assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["m01", "m02"]
-    assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["m09", "m10"]
+    assert sorted(c[1] for c in actions.calls if c[0] == "flag") == ["work:m01", "work:m02"]
+    assert sorted(c[1] for c in actions.calls if c[0] == "unsub") == ["home:m09", "home:m10"]
     assert live.auto_unsubscribed == 2
-    assert kinds(store) == [("m06", "delete"), ("m11", "unsubscribe"), ("m12", "unsubscribe")]
+    assert kinds(store) == [
+        ("home:m11", "unsubscribe"),
+        ("home:m12", "unsubscribe"),
+        ("work:m06", "delete"),
+    ]
     assert store.list_unapplied_decisions() == []
 
 
@@ -421,7 +454,7 @@ def test_partial_live_run_keeps_backfill(store):
     run_pipeline(
         settings=Settings(),
         mails=load_mails(),
-        swarm=FakeSwarm(skip={"m01"}),
+        swarm=FakeSwarm(skip={"work:m01"}),
         store=store,
         actions=FakeActions(store),
         dry_run=False,
@@ -434,11 +467,11 @@ def test_partial_live_run_keeps_backfill(store):
 
 def test_undecided_mails_retried_next_run(store):
     kw = {"settings": Settings(), "store": store, "actions": FakeActions(store), "dry_run": False}
-    run_pipeline(**kw, mails=load_mails(), swarm=FakeSwarm(skip={"m01", "m03"}))
+    run_pipeline(**kw, mails=load_mails(), swarm=FakeSwarm(skip={"work:m01", "work:m03"}))
     swarm = FakeSwarm()
     s = run_pipeline(**kw, mails=[], swarm=swarm)
-    assert swarm.calls == [["m03", "m01"]]  # newest first, oldest last
-    assert s.processed == 2 and store.is_decided("m01")
+    assert swarm.calls == [["work:m03", "work:m01"]]  # newest first, oldest last
+    assert s.processed == 2 and store.is_decided("work:m01")
 
 
 def test_crash_marks_run_failed(store):
@@ -473,7 +506,7 @@ def test_double_approve_runs_action_once(store):
             return super().trash(mail_id)
 
     actions = Slow(store)
-    aid = _pending(store, "m06", "delete")
+    aid = _pending(store, "work:m06", "delete")
     results = []
 
     def approve():
@@ -487,7 +520,7 @@ def test_double_approve_runs_action_once(store):
         t.start()
     for t in threads:
         t.join()
-    assert [c for c in actions.calls if c[0] == "trash"] == [("trash", "m06")]
+    assert [c for c in actions.calls if c[0] == "trash"] == [("trash", "work:m06")]
     assert sorted(results) == ["done", "not pending"]
 
 
@@ -499,7 +532,7 @@ def test_approve_action_exception_marks_failed(store):
         def trash(self, mail_id):
             raise RuntimeError("no gmail")
 
-    aid = _pending(store, "m06", "delete")
+    aid = _pending(store, "work:m06", "delete")
     with pytest.raises(RuntimeError):
         resolve_approval(store, Broken(store), aid, True)
     assert store.get_approval(aid).status == "failed"

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
@@ -8,23 +9,34 @@ from pigeon.api import Deps, create_app
 from pigeon.config import Settings
 from pigeon.pipeline import RunSummary
 from pigeon.store import Store
-from pigeon.swarm.schema import Decision, MailItem, Signals
+from pigeon.swarm.schema import Decision, MailItem, Signals, split_mail_id
 
 NOW = datetime(2026, 12, 8, 18, tzinfo=UTC)
 
 
-def make_mail(id, hour=12, **kw):
+def make_mail(mail_id: str, hour: int = 12, **overrides: Any) -> MailItem:
+    """Build an account-scoped mail from a full mail id.
+
+    Args:
+        mail_id: Full id in the form `account_id:native_id`.
+        hour: Hour of the mail date on 2026-12-08.
+        **overrides: Fields that replace the defaults.
+
+    Returns:
+        The mail item.
+    """
+    account_id, native_id = split_mail_id(mail_id)
     base = dict(  # noqa: C408
-        id=id, thread_id="t-" + id, from_name="Ann", from_addr="ann@example.com",
-        to=["me@example.com"], cc=[], subject=f"Subject {id}",
-        date=datetime(2026, 12, 8, hour, tzinfo=UTC), snippet="snip", body=f"body of {id}",
+        id=mail_id, account_id=account_id, native_id=native_id, thread_id="t-" + mail_id, from_name="Ann", from_addr="ann@example.com",
+        to=["me@example.com"], cc=[], subject=f"Subject {mail_id}",
+        date=datetime(2026, 12, 8, hour, tzinfo=UTC), snippet="snip", body=f"body of {mail_id}",
         labels=["INBOX"],
         signals=Signals(
             user_in_to=True, thread_started_by_user=False,
             has_list_unsubscribe=False, one_click=False,
         ),
     )  # fmt: skip
-    base.update(kw)
+    base.update(overrides)
     return MailItem(**base)
 
 
@@ -42,8 +54,16 @@ class FakeActions:
         self.trash_ok = trash_ok
         self.trashed = []
 
-    def trash(self, mail_id):
-        self.trashed.append(mail_id)
+    def trash(self, mail: MailItem) -> bool:
+        """Record a trash call.
+
+        Args:
+            mail: Mail being trashed.
+
+        Returns:
+            The configured trash outcome.
+        """
+        self.trashed.append(mail.id)
         return self.trash_ok
 
     def unsubscribe(self, mail, allow_get=False):
@@ -102,14 +122,14 @@ def client(store, actions):
 
 
 def seed(store):
-    store.upsert_mail(make_mail("m1", 9))
-    store.upsert_mail(make_mail("m2", 10))
-    store.upsert_mail(make_mail("m3", 11))
-    store.upsert_mail(make_mail("m4", 12))  # undecided
+    store.upsert_mail(make_mail("work:m1", 9))
+    store.upsert_mail(make_mail("work:m2", 10))
+    store.upsert_mail(make_mail("work:m3", 11))
+    store.upsert_mail(make_mail("work:m4", 12))  # undecided
     run = store.start_run(False)
-    store.save_decision(run, make_decision("m1", "work", 40, True))
-    store.save_decision(run, make_decision("m2", "personal", 90, True))
-    store.save_decision(run, make_decision("m3", "newsletter", 10, False))
+    store.save_decision(run, make_decision("work:m1", "work", 40, True))
+    store.save_decision(run, make_decision("work:m2", "personal", 90, True))
+    store.save_decision(run, make_decision("work:m3", "newsletter", 10, False))
     store.finish_run(run, "done", "# Digest")
     return run
 
@@ -126,7 +146,7 @@ def test_digest_returns_flagged_sorted(client, store):
     assert body["run_id"] == run
     assert body["digest"] == "# Digest"
     assert body["finished_at"] is not None
-    assert [m["id"] for m in body["flagged"]] == ["m2", "m1"]
+    assert [m["id"] for m in body["flagged"]] == ["work:m2", "work:m1"]
     assert "body" not in body["flagged"][0]
     assert body["flagged"][0]["decision"]["category"] == "personal"
 
@@ -140,19 +160,19 @@ def test_digest_skips_running_run(client, store):
 
 def test_digest_flagged_limited_to_window(client, store):
     seed(store)
-    store.upsert_mail(make_mail("old", date=datetime(2026, 12, 6, 9, tzinfo=UTC)))
+    store.upsert_mail(make_mail("work:old", date=datetime(2026, 12, 6, 9, tzinfo=UTC)))
     run = store.start_run(False)
-    store.save_decision(run, make_decision("old", "work", 99, True))
+    store.save_decision(run, make_decision("work:old", "work", 99, True))
     store.finish_run(run, "ok", "d")
-    assert [m["id"] for m in client.get("/digest/today").json()["flagged"]] == ["m2", "m1"]
+    assert [m["id"] for m in client.get("/digest/today").json()["flagged"]] == ["work:m2", "work:m1"]
 
 
 def test_mails_filter_flagged(client, store):
     seed(store)
-    assert {m["id"] for m in client.get("/mails").json()} == {"m1", "m2", "m3", "m4"}
-    assert [m["id"] for m in client.get("/mails?flagged=true").json()] == ["m2", "m1"]
-    assert [m["id"] for m in client.get("/mails?category=newsletter").json()] == ["m3"]
-    undecided = next(m for m in client.get("/mails").json() if m["id"] == "m4")
+    assert {m["id"] for m in client.get("/mails").json()} == {"work:m1", "work:m2", "work:m3", "work:m4"}
+    assert [m["id"] for m in client.get("/mails?flagged=true").json()] == ["work:m2", "work:m1"]
+    assert [m["id"] for m in client.get("/mails?category=newsletter").json()] == ["work:m3"]
+    undecided = next(m for m in client.get("/mails").json() if m["id"] == "work:m4")
     assert undecided["decision"] is None
     assert undecided["date"].endswith(("Z", "+00:00"))
 
@@ -167,20 +187,20 @@ def test_mail_404(client):
 
 def test_mail_detail_has_body_and_decision(client, store):
     seed(store)
-    j = client.get("/mails/m2").json()
-    assert j["body"] == "body of m2"
+    j = client.get("/mails/work:m2").json()
+    assert j["body"] == "body of work:m2"
     assert j["decision"]["priority"] == 90
-    assert client.get("/mails/m4").json()["decision"] is None
+    assert client.get("/mails/work:m4").json()["decision"] is None
 
 
 def test_approve_flow_and_409_on_second_approve(client, store, actions):
     seed(store)
-    aid = store.add_approval("m3", "delete", ["stale"])
+    aid = store.add_approval("work:m3", "delete", ["stale"])
     assert [a["id"] for a in client.get("/approvals").json()] == [aid]
     r = client.post(f"/approvals/{aid}", json={"approve": True})
     assert r.status_code == 200
     assert r.json()["status"] == "done"
-    assert actions.trashed == ["m3"]
+    assert actions.trashed == ["work:m3"]
     assert client.post(f"/approvals/{aid}", json={"approve": True}).status_code == 409
     assert client.post("/approvals/999", json={"approve": True}).status_code == 404
     assert client.get("/approvals").json() == []
@@ -196,7 +216,7 @@ def test_reject_does_not_need_gmail(store):
     )  # fmt: skip
     c = TestClient(create_app(deps))
     seed(store)
-    aid = store.add_approval("m3", "delete", ["stale"])
+    aid = store.add_approval("work:m3", "delete", ["stale"])
     r = c.post(f"/approvals/{aid}", json={"approve": False})
     assert r.status_code == 200
     assert r.json()["status"] == "rejected"
@@ -204,10 +224,10 @@ def test_reject_does_not_need_gmail(store):
 
 def test_batch_approvals_partial_failure(client, store, actions):
     seed(store)
-    a1 = store.add_approval("m1", "delete", ["x"])
-    a2 = store.add_approval("m2", "delete", ["y"])
+    a1 = store.add_approval("work:m1", "delete", ["x"])
+    a2 = store.add_approval("work:m2", "delete", ["y"])
     store.resolve_approval(a2, "rejected")
-    a3 = store.add_approval("m3", "delete", ["z"])
+    a3 = store.add_approval("work:m3", "delete", ["z"])
     r = client.post("/approvals/batch", json={"ids": [a1, a2, 999, a3], "approve": True})
     assert r.status_code == 200
     out = r.json()
@@ -219,12 +239,12 @@ def test_batch_approvals_partial_failure(client, store, actions):
     ]
     assert out[0]["approval"]["status"] == "done"
     assert out[1]["approval"] is None
-    assert actions.trashed == ["m1", "m3"]
+    assert actions.trashed == ["work:m1", "work:m3"]
 
 
 def test_actions_limit(client, store):
     for i in range(5):
-        store.log_action("m1", f"a{i}", "ok", "d")
+        store.log_action("work:m1", f"a{i}", "ok", "d")
     rows = client.get("/actions?limit=2").json()
     assert [r["action"] for r in rows] == ["a4", "a3"]
     assert set(rows[0]) == {"id", "mail_id", "action", "status", "detail", "at"}
@@ -238,7 +258,7 @@ def test_post_runs_dry_run(store, monkeypatch, tmp_path):
         return RunSummary(run_id="r1", processed=2, digest="d")
 
     monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
-    mails = [make_mail("m1")]
+    mails = [make_mail("work:m1")]
     swarm = FakeSwarm()
     deps = Deps(
         store=store, settings=Settings(dry_run_dir=tmp_path / "dry_runs"),
@@ -310,17 +330,17 @@ def test_post_runs_503_without_provisioning(store):
 
 def test_chat_streams_text(client, store):
     seed(store)
-    r = client.post("/mails/m1/chat", json={"message": "hi"})
+    r = client.post("/mails/work:m1/chat", json={"message": "hi"})
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/plain")
     assert "utf-8" in r.headers["content-type"]
-    assert r.text == "Hello re m1: hi"
+    assert r.text == "Hello re work:m1: hi"
     assert client.post("/mails/nope/chat", json={"message": "hi"}).status_code == 404
 
 
 def test_draft_saved(client, store):
     seed(store)
-    r = client.post("/mails/m1/draft", json={"body": "Thanks"})
+    r = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
     assert r.status_code == 200
     assert r.json() == {"draft_id": "d1"}
     assert client.post("/mails/nope/draft", json={"body": "x"}).status_code == 404
@@ -329,7 +349,7 @@ def test_draft_saved(client, store):
 def test_draft_502_on_gmail_failure(client, store, actions):
     seed(store)
     actions.draft_id = None
-    r = client.post("/mails/m1/draft", json={"body": "Thanks"})
+    r = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
     assert r.status_code == 502
 
 

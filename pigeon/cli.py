@@ -129,12 +129,15 @@ def _cmd_run(args, settings: Settings) -> None:
     from pigeon.gmail.actions import GmailActions
     from pigeon.gmail.fetch import GmailFetcher
     from pigeon.pipeline import RunInProgress
+    from pigeon.swarm.schema import INTERIM_ACCOUNT_ID
 
     store = Store(settings.db_path)
     if store.has_running_run():  # e.g. a run started from the app's API
         sys.exit("run already in progress")
     service, settings = _service_and_settings(settings)
-    fetcher = GmailFetcher(service, store, settings.user_email, settings.body_limit)
+    fetcher = GmailFetcher(
+        service, store, INTERIM_ACCOUNT_ID, settings.user_email, settings.body_limit
+    )
     mails = fetch_for_run(fetcher, store, settings)
     try:
         with httpx.Client() as http:

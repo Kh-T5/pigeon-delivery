@@ -25,7 +25,14 @@ from pigeon.pipeline import (
 )
 from pigeon.reply import save_draft
 from pigeon.store import ActionRecord, Approval, Store
-from pigeon.swarm.schema import Category, Decision, MailItem, Signals, UnsubscribeInfo
+from pigeon.swarm.schema import (
+    INTERIM_ACCOUNT_ID,
+    Category,
+    Decision,
+    MailItem,
+    Signals,
+    UnsubscribeInfo,
+)
 
 log = logging.getLogger(__name__)
 
@@ -322,7 +329,12 @@ def build_deps(settings: Settings) -> Deps:
 
         service, resolved = gmail()
         fetcher = GmailFetcher(
-            service, store, resolved.user_email, resolved.body_limit, lock=gmail_lock
+            service,
+            store,
+            INTERIM_ACCOUNT_ID,
+            resolved.user_email,
+            resolved.body_limit,
+            lock=gmail_lock,
         )
         return fetch_for_run(fetcher, store, resolved)
 

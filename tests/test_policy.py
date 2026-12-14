@@ -8,11 +8,20 @@ from pigeon.swarm.schema import Category, Decision, MailItem, Signals, Unsubscri
 T = 0.9
 
 
-def make_mail(unsub="default", sent=False) -> MailItem:
+def make_mail(unsub: UnsubscribeInfo | None | str = "default", sent: bool = False) -> MailItem:
+    """Build a mail with the given unsubscribe info.
+
+    Args:
+        unsub: Unsubscribe info, None for none, or "default" for a one-click https link.
+        sent: Whether the user has written to the sender.
+
+    Returns:
+        The mail item.
+    """
     if unsub == "default":
         unsub = UnsubscribeInfo(https_url="https://x.test/u", one_click=True)
     return MailItem(
-        id="m1", thread_id="t1", from_name="Shop", from_addr="shop@x.test",
+        id="work:m1", account_id="work", native_id="m1", thread_id="t1", from_name="Shop", from_addr="shop@x.test",
         to=["me@x.test"], cc=[], subject="Sale", date=datetime(2026, 1, 1, tzinfo=UTC),
         snippet="", body="", labels=[], list_unsubscribe=unsub,
         signals=Signals(
@@ -24,7 +33,7 @@ def make_mail(unsub="default", sent=False) -> MailItem:
 
 def make_decision(category=Category.ad, triage=0.95, verifier=0.93) -> Decision:
     return Decision(
-        mail_id="m1", category=category, priority=10, flag_today=False, needs_reply=False,
+        mail_id="work:m1", category=category, priority=10, flag_today=False, needs_reply=False,
         priority_reason="", summary="", triage_ad_confidence=triage,
         verifier_ad_confidence=verifier, delete_candidate=False,
     )

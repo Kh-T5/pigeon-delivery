@@ -51,9 +51,22 @@ def test_html_to_text_drops_script_style():
     assert "x()" not in t and "a{}" not in t and "Hi" in t and "<" not in t
 
 
+def test_parse_message_scopes_id_to_account() -> None:
+    """The mail id is the account id plus the raw Gmail id.
+
+    Returns:
+        None.
+    """
+    raw_message = load("plain")
+    item = parse_message(raw_message, "work", "me@x.com", 2000)
+    assert item.id == f"work:{raw_message['id']}"
+    assert item.native_id == raw_message["id"]
+    assert item.account_id == "work"
+
+
 def test_parse_message_plain():
-    m = parse_message(load("plain"), "Me@X.com", 2000)
-    assert m.id == "m1" and m.thread_id == "t_m1"
+    m = parse_message(load("plain"), "work", "Me@X.com", 2000)
+    assert m.id == "work:m1" and m.native_id == "m1" and m.thread_id == "t_m1"
     assert m.from_name == "Alice A" and m.from_addr == "alice@example.com"
     assert m.to == ["me@x.com", "o@y.com"] and m.cc == ["c@z.com"]
     assert m.body == "Hi there, plain body."
@@ -66,33 +79,33 @@ def test_parse_message_plain():
 
 
 def test_parse_message_multipart_prefers_plain():
-    assert parse_message(load("multipart_alternative"), "me@x.com", 2000).body == "PLAINVERSION"
+    assert parse_message(load("multipart_alternative"), "work", "me@x.com", 2000).body == "PLAINVERSION"
 
 
 def test_parse_message_html_only_and_truncation():
-    m = parse_message(load("html_only"), "me@x.com", 2000)
+    m = parse_message(load("html_only"), "work", "me@x.com", 2000)
     assert "<" not in m.body and "x()" not in m.body and "word" in m.body
     assert len(m.body) <= 2000
 
 
 def test_parse_message_signals_unsub():
-    m = parse_message(load("oneclick"), "me@x.com", 2000)
+    m = parse_message(load("oneclick"), "work", "me@x.com", 2000)
     assert m.signals.has_list_unsubscribe and m.signals.one_click
-    g = parse_message(load("get_only"), "me@x.com", 2000)
+    g = parse_message(load("get_only"), "work", "me@x.com", 2000)
     assert g.signals.has_list_unsubscribe and not g.signals.one_click
-    bad = parse_message(load("malformed"), "me@x.com", 2000)
+    bad = parse_message(load("malformed"), "work", "me@x.com", 2000)
     assert not bad.signals.has_list_unsubscribe and bad.list_unsubscribe is None
 
 
 def test_parse_message_date_fallback():
     raw = load("plain")
     raw["payload"]["headers"] = [h for h in raw["payload"]["headers"] if h["name"] != "Date"]
-    m = parse_message(raw, "me@x.com", 2000)
+    m = parse_message(raw, "work", "me@x.com", 2000)
     assert m.date.tzinfo is not None and m.date.year == 2026
 
 
 def test_parse_message_latin1_does_not_raise():
-    m = parse_message(load("latin1"), "me@x.com", 2000)
+    m = parse_message(load("latin1"), "work", "me@x.com", 2000)
     assert m.body == "café crème"
 
 
@@ -122,7 +135,7 @@ class FakeGmail:
 
 def test_has_sent_to_uses_cache(tmp_path):
     svc = FakeGmail({"messages": [{"id": "s1"}]})
-    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     assert f.has_sent_to("A@x.com") is True
     assert svc.calls == 1
     assert f.has_sent_to("a@x.com") is True
@@ -132,7 +145,7 @@ def test_has_sent_to_uses_cache(tmp_path):
 def test_has_sent_to_does_not_cache_false(tmp_path):
     svc = FakeGmail()
     store = Store(tmp_path / "t.db")
-    f = GmailFetcher(svc, store, "me@x.com", 2000)
+    f = GmailFetcher(svc, store, "work", "me@x.com", 2000)
     assert f.has_sent_to("a@x.com") is False
     assert f.has_sent_to("a@x.com") is False
     assert svc.calls == 1
@@ -141,7 +154,7 @@ def test_has_sent_to_does_not_cache_false(tmp_path):
 
 def test_has_sent_to_caches_true(tmp_path):
     svc = FakeGmail({"messages": [{"id": "s1"}]})
-    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     assert f.has_sent_to("a@x.com") is True
     assert f.has_sent_to("a@x.com") is True
     assert svc.calls == 1
@@ -151,7 +164,7 @@ def test_has_sent_to_caches_true(tmp_path):
 def test_has_sent_to_rejects_unsafe_addr(tmp_path, addr):
     svc = FakeGmail()
     store = Store(tmp_path / "t.db")
-    f = GmailFetcher(svc, store, "me@x.com", 2000)
+    f = GmailFetcher(svc, store, "work", "me@x.com", 2000)
     assert f.has_sent_to(addr) is True
     assert svc.calls == 0
     assert store.get_sent_cache(addr.lower()) is None
@@ -204,9 +217,9 @@ class _Call2:
 
 def test_fetch_recent_pages_and_signals(tmp_path):
     svc = FullFake()
-    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     items = f.fetch_recent(24, 3, now=1_765_000_000.5)
-    assert [i.id for i in items] == ["m1", "m4", "m5"]
+    assert [i.id for i in items] == ["work:m1", "work:m4", "work:m5"]
     assert svc.queries[0] == f"in:inbox after:{1_765_000_000 - 24 * 3600}"
     assert [i.signals.thread_started_by_user for i in items] == [False, True, False]
     assert all(i.signals.user_has_sent_to_sender is False for i in items)
@@ -244,17 +257,17 @@ class GoneFake(FullFake):
 
 def test_fetch_skips_deleted_message(tmp_path):
     store = Store(tmp_path / "t.db")
-    f = GmailFetcher(GoneFake(gone_message="m4"), store, "me@x.com", 2000)
-    assert [i.id for i in f.fetch_recent(24, 3)] == ["m1", "m5"]
-    f = GmailFetcher(GoneFake(gone_thread="t_m4"), store, "me@x.com", 2000)
-    assert [i.id for i in f.fetch_recent(24, 3)] == ["m1", "m5"]
+    f = GmailFetcher(GoneFake(gone_message="m4"), store, "work", "me@x.com", 2000)
+    assert [i.id for i in f.fetch_recent(24, 3)] == ["work:m1", "work:m5"]
+    f = GmailFetcher(GoneFake(gone_thread="t_m4"), store, "work", "me@x.com", 2000)
+    assert [i.id for i in f.fetch_recent(24, 3)] == ["work:m1", "work:m5"]
 
 
 def test_fetch_other_http_errors_propagate(tmp_path):
     from googleapiclient.errors import HttpError
 
     svc = GoneFake(gone_message="m4", status=500)
-    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    f = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     with pytest.raises(HttpError):
         f.fetch_recent(24, 3)
 
@@ -282,7 +295,7 @@ def test_execute_passes_retry_budget(tmp_path):
             return {}
 
     request = RecordingRequest()
-    fetcher = GmailFetcher(FullFake(), Store(tmp_path / "t.db"), "me@x.com", 2000)
+    fetcher = GmailFetcher(FullFake(), Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     fetcher._execute(request)
     assert request.num_retries_seen == [GMAIL_REQUEST_RETRIES] == [6]
 
@@ -344,7 +357,7 @@ def test_first_message_in_thread_skips_threads_get(tmp_path):
     """A message whose id equals its thread id is the thread starter, so no threads.get."""
     raws = {"t1": _raw_message("t1", "t1")}
     svc = CountingFake({None: {"messages": [{"id": "t1"}]}}, raws)
-    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     items = fetcher.fetch_recent(24, 5)
     assert svc.thread_requests == []
     assert [item.signals.thread_started_by_user for item in items] == [False]
@@ -358,7 +371,7 @@ def test_first_message_from_user_is_thread_starter_without_api_call(tmp_path):
         for h in raw["payload"]["headers"]
     ]
     svc = CountingFake({None: {"messages": [{"id": "t2"}]}}, {"t2": raw})
-    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     items = fetcher.fetch_recent(24, 5)
     assert svc.thread_requests == []
     assert [item.signals.thread_started_by_user for item in items] == [True]
@@ -368,7 +381,7 @@ def test_non_first_messages_share_one_threads_get(tmp_path):
     """Two non-first messages in one thread trigger a single threads.get, memoized per thread."""
     raws = {"a2": _raw_message("a2", "t_shared"), "a3": _raw_message("a3", "t_shared")}
     svc = CountingFake({None: {"messages": [{"id": "a2"}, {"id": "a3"}]}}, raws)
-    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     items = fetcher.fetch_recent(24, 5)
     assert svc.thread_requests == ["t_shared"]
     assert [item.signals.thread_started_by_user for item in items] == [False, False]
@@ -378,7 +391,7 @@ def test_has_sent_to_queried_once_per_sender(tmp_path):
     """Two mails from the same sender trigger one Sent search."""
     raws = {"a2": _raw_message("a2", "t_a2"), "a3": _raw_message("a3", "t_a3")}
     svc = CountingFake({None: {"messages": [{"id": "a2"}, {"id": "a3"}]}}, raws)
-    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "me@x.com", 2000)
+    fetcher = GmailFetcher(svc, Store(tmp_path / "t.db"), "work", "me@x.com", 2000)
     items = fetcher.fetch_recent(24, 5)
     assert len(svc.sent_queries()) == 1
     assert [item.signals.user_has_sent_to_sender for item in items] == [False, False]

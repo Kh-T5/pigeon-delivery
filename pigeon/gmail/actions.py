@@ -92,24 +92,41 @@ class GmailActions:
         self._labels = labels
         return labels
 
-    def flag_important(self, mail_id: str) -> bool:
+    def flag_important(self, mail: MailItem) -> bool:
+        """Star a mail and add the important label.
+
+        Args:
+            mail: Mail to flag.
+
+        Returns:
+            True on success, False when Gmail refused the request.
+        """
         try:
             ids = self.ensure_labels()
-            self._modify(mail_id, [ids[LABEL_IMPORTANT], "STARRED"])
-        except HttpError as e:
-            self._fail(mail_id, "flag_important", e)
+            self._modify(mail.native_id, [ids[LABEL_IMPORTANT], "STARRED"])
+        except HttpError as error:
+            self._fail(mail.id, "flag_important", error)
             return False
-        self.store.log_action(mail_id, "flag_important", "ok")
+        self.store.log_action(mail.id, "flag_important", "ok")
         return True
 
-    def label_category(self, mail_id: str, category: Category) -> bool:
+    def label_category(self, mail: MailItem, category: Category) -> bool:
+        """Add the label of a category to a mail.
+
+        Args:
+            mail: Mail to label.
+            category: Category whose label is added.
+
+        Returns:
+            True on success, False when Gmail refused the request.
+        """
         try:
             ids = self.ensure_labels()
-            self._modify(mail_id, [ids[category_label(category)]])
-        except HttpError as e:
-            self._fail(mail_id, "label_category", e)
+            self._modify(mail.native_id, [ids[category_label(category)]])
+        except HttpError as error:
+            self._fail(mail.id, "label_category", error)
             return False
-        self.store.log_action(mail_id, "label_category", "ok", str(category))
+        self.store.log_action(mail.id, "label_category", "ok", str(category))
         return True
 
     # -- unsubscribe
@@ -149,7 +166,7 @@ class GmailActions:
         # Archive only after a successful unsubscribe; an archive failure does not undo it.
         try:
             ids = self.ensure_labels()
-            self._modify(mail.id, [ids[LABEL_UNSUBSCRIBED]], ["INBOX"])
+            self._modify(mail.native_id, [ids[LABEL_UNSUBSCRIBED]], ["INBOX"])
         except HttpError as e:
             self._fail(mail.id, "archive", e)
         else:
@@ -169,13 +186,21 @@ class GmailActions:
         self._execute(self.service.users().messages().send(userId="me", body={"raw": _raw(msg)}))
 
     # -- trash / drafts
-    def trash(self, mail_id: str) -> bool:
+    def trash(self, mail: MailItem) -> bool:
+        """Move a mail to the Gmail trash.
+
+        Args:
+            mail: Mail to trash.
+
+        Returns:
+            True on success, False when Gmail refused the request.
+        """
         try:
-            self._execute(self.service.users().messages().trash(userId="me", id=mail_id))
-        except HttpError as e:
-            self._fail(mail_id, "trash", e)
+            self._execute(self.service.users().messages().trash(userId="me", id=mail.native_id))
+        except HttpError as error:
+            self._fail(mail.id, "trash", error)
             return False
-        self.store.log_action(mail_id, "trash", "ok")
+        self.store.log_action(mail.id, "trash", "ok")
         return True
 
     def create_draft(self, mail: MailItem, body: str) -> str | None:
