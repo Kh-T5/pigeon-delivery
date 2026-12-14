@@ -182,6 +182,120 @@ def test_cli_add_gmail_duplicate_removes_new_token(
     assert (environment.tokens_dir / "work.json").exists()
 
 
+def list_file_names(directory: Path) -> list[str]:
+    """List the names of the files in a directory.
+
+    Args:
+        directory: Directory to list.
+
+    Returns:
+        The sorted file names, empty when the directory does not exist.
+    """
+    if not directory.exists():
+        return []
+    return sorted(path.name for path in directory.iterdir())
+
+
+def test_cli_auth_gmail_matching_address_replaces_token(
+    environment: Settings, fake_gmail_signin: dict[str, str]
+) -> None:
+    """A sign-in as the registered address replaces the token and leaves no pending file.
+
+    Args:
+        environment: Settings pointing at the temporary directory.
+        fake_gmail_signin: Fake sign-in that reports `me@example.com`.
+    """
+    cli.main(["accounts", "add", "gmail", "work"])
+    token_path: Path = environment.tokens_dir / "work.json"
+    token_path.write_text("old")
+    fake_gmail_signin["address"] = "ME@Example.com"
+    cli.main(["accounts", "auth", "work"])
+    assert token_path.read_text() == "{}"
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert list_file_names(environment.tokens_dir) == ["work.json"]
+
+
+def test_cli_auth_gmail_mismatch_keeps_old_token(
+    capsys: pytest.CaptureFixture[str],
+    environment: Settings,
+    fake_gmail_signin: dict[str, str],
+) -> None:
+    """Another signed-in address exits non-zero, names both addresses and keeps the token.
+
+    Args:
+        capsys: Pytest output capture.
+        environment: Settings pointing at the temporary directory.
+        fake_gmail_signin: Fake sign-in whose reported address is changed by the test.
+    """
+    cli.main(["accounts", "add", "gmail", "work"])
+    token_path: Path = environment.tokens_dir / "work.json"
+    token_path.write_text("old")
+    registry_before: str = environment.accounts_path.read_text()
+    fake_gmail_signin["address"] = "intruder@example.com"
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["accounts", "auth", "work"])
+    assert raised.value.code not in (0, None)
+    assert "me@example.com" in str(raised.value.code)
+    assert "intruder@example.com" in str(raised.value.code)
+    assert token_path.read_text() == "old"
+    assert list_file_names(environment.tokens_dir) == ["work.json"]
+    assert environment.accounts_path.read_text() == registry_before
+    assert "Authorized" not in capsys.readouterr().out
+
+
+def test_cli_auth_gmail_mismatch_without_previous_token_leaves_none(
+    environment: Settings, fake_gmail_signin: dict[str, str]
+) -> None:
+    """A mismatch with no earlier token leaves no token and no pending file.
+
+    Args:
+        environment: Settings pointing at the temporary directory.
+        fake_gmail_signin: Fake sign-in whose reported address is changed by the test.
+    """
+    cli.main(["accounts", "add", "gmail", "work"])
+    (environment.tokens_dir / "work.json").unlink()
+    fake_gmail_signin["address"] = "intruder@example.com"
+    with pytest.raises(SystemExit):
+        cli.main(["accounts", "auth", "work"])
+    assert list_file_names(environment.tokens_dir) == []
+
+
+def test_cli_auth_gmail_removes_stale_pending_token_and_cleans_up_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    environment: Settings,
+    fake_gmail_signin: dict[str, str],
+) -> None:
+    """A stale pending file is removed first, and a profile failure deletes the new one.
+
+    Args:
+        monkeypatch: Pytest fixture used to make the profile call fail.
+        environment: Settings pointing at the temporary directory.
+        fake_gmail_signin: Fake sign-in that reports `me@example.com`.
+    """
+    cli.main(["accounts", "add", "gmail", "work"])
+    token_path: Path = environment.tokens_dir / "work.json"
+    token_path.write_text("old")
+    (environment.tokens_dir / "work.json.pending").write_text("stale")
+
+    def failing_profile(service: object) -> str:
+        """Fail like a broken profile call.
+
+        Args:
+            service: Placeholder service object.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("profile failed")
+
+    monkeypatch.setattr(cli, "fetch_profile_address", failing_profile)
+    with pytest.raises(RuntimeError):
+        cli.main(["accounts", "auth", "work"])
+    assert token_path.read_text() == "old"
+    assert list_file_names(environment.tokens_dir) == ["work.json"]
+
+
 def test_cli_add_imap_checks_login_and_stores_password(
     monkeypatch: pytest.MonkeyPatch,
     environment: Settings,

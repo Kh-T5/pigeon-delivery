@@ -7,6 +7,7 @@ import getpass
 import imaplib
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -175,6 +176,37 @@ def _authorize_gmail(settings: Settings, account_id: str) -> str:
     return fetch_profile_address(service)
 
 
+def _reauthorize_gmail(settings: Settings, account: Account) -> None:
+    """Sign in again and replace the token only when the profile is the registered address.
+
+    The sign-in writes to `<token>.pending` next to the token. A matching address moves
+    it over the token atomically; any other outcome deletes it and keeps the old token.
+
+    Args:
+        settings: Runtime settings.
+        account: Registered Gmail account to authorize again.
+
+    Raises:
+        SystemExit: With a message naming both addresses when the signed-in address differs.
+    """
+    token_path: Path = gmail_token_path(settings, account.id)
+    pending_path: Path = token_path.with_name(f"{token_path.name}.pending")
+    pending_path.unlink(missing_ok=True)
+    try:
+        service: Any = get_service(
+            settings.credentials_path, pending_path, account.id, interactive=True
+        )
+        signed_in_address: str = fetch_profile_address(service)
+        if signed_in_address.lower() != account.address.lower():
+            sys.exit(
+                f"signed in as {signed_in_address} but account {account.id} is "
+                f"{account.address}; the token was not changed"
+            )
+        os.replace(pending_path, token_path)
+    finally:
+        pending_path.unlink(missing_ok=True)
+
+
 def _check_imap_password(account: Account) -> str:
     """Ask for the IMAP password of an account and check that the login works.
 
@@ -294,12 +326,13 @@ def _accounts_auth(arguments: argparse.Namespace, settings: Settings) -> None:
         None.
 
     Raises:
-        SystemExit: With a message when the account is unknown or the IMAP login fails.
+        SystemExit: With a message when the account is unknown, the IMAP login fails or
+            the Gmail sign-in is another address than the registered one.
     """
     registry: AccountRegistry = AccountRegistry(settings.accounts_path)
     account: Account = _require_account(registry, arguments.id)
     if account.provider == "gmail":
-        _authorize_gmail(settings, account.id)
+        _reauthorize_gmail(settings, account)
     else:
         set_imap_password(account.id, _check_imap_password(account))
     print(f"Authorized account {account.id}")
