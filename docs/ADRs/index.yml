@@ -27,13 +27,14 @@ adrs:
     title: Triage several mail accounts through a provider abstraction
     status: accepted
     date: 2026-12-14
-    amended: []
+    amended: [2026-12-14]
     topics: [accounts, providers, imap, gmail, smtp, keychain, secrets, store, schema, migration, unsubscribe, quota, api]
     paths:
       - pigeon/accounts/**
       - pigeon/providers/**
       - pigeon/store.py
       - pigeon/pipeline.py
+      - pigeon/policy.py
       - pigeon/api.py
       - pigeon/cli.py
       - pigeon/swarm/schema.py
