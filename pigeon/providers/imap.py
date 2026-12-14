@@ -1,8 +1,9 @@
 """Generic IMAP provider: connection handling, folder discovery and the read side.
 
 Every read uses ``BODY.PEEK[]`` and read-only selects so fetching never changes
-the ``\\Seen`` state. The mutating methods of the provider contract are stubs
-until the write side is added.
+the ``\\Seen`` state. Every mutation first passes ``_uid_for_write``, which
+refuses to touch a mailbox whose UIDVALIDITY changed since the fetch. Drafts are
+appended and never sent; the only mail sent over SMTP is the mailto unsubscribe.
 """
 
 from __future__ import annotations
@@ -15,14 +16,21 @@ import smtplib
 import threading
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from email.errors import HeaderParseError
 from email.message import EmailMessage, Message
-from email.utils import getaddresses, parsedate_to_datetime
+from email.utils import getaddresses, make_msgid, parsedate_to_datetime
 from typing import Literal, TypeVar
 
 import httpx
 
 from pigeon.accounts.model import Account, ImapSettings
-from pigeon.providers.message import html_to_text, normalize_address, parse_list_unsubscribe
+from pigeon.providers.message import (
+    build_reply_message,
+    html_to_text,
+    normalize_address,
+    parse_list_unsubscribe,
+)
+from pigeon.providers.unsubscribe import run_unsubscribe
 from pigeon.store import Store
 from pigeon.swarm.schema import Category, MailItem, Signals, make_mail_id
 
@@ -210,6 +218,7 @@ class ImapProvider:
         self._connection: imaplib.IMAP4 | None = None
         self._lock = threading.RLock()
         self._folders: dict[str, str | None] = {}
+        self._custom_keywords: bool = False
 
     def _run(self, operation: Callable[[imaplib.IMAP4], ResultType]) -> ResultType:
         """Run an operation on the shared connection, reconnecting once on failure.
@@ -451,88 +460,318 @@ class ImapProvider:
         return bool((data[0] or b"").strip())
 
     def prepare(self) -> None:
-        """Prepare the account for mutations.
+        """Connect, log in and resolve every folder role before any mutation.
 
         Returns:
             None.
 
         Raises:
-            NotImplementedError: Always, until the write side exists.
+            imaplib.IMAP4.error: If the login is rejected or a command fails.
+            OSError: If the server cannot be reached.
         """
-        raise NotImplementedError
+        with self._lock:
+            self._run(lambda connection: connection.noop())
+            for role in _SPECIAL_USE_ATTRIBUTES:
+                self.resolve_folder(role)
+
+    def _uid_for_write(self, mail: MailItem, action: str) -> str | None:
+        """Select the inbox for writing and check that the mailbox was not renumbered.
+
+        Every mutation goes through this guard. It also records whether the
+        server allows custom keywords.
+
+        Args:
+            mail: Mail about to be changed.
+            action: Action name used for the action log on refusal.
+
+        Returns:
+            The UID as a string, or None when UIDVALIDITY changed or the id is
+            malformed; the refusal is logged as failed.
+
+        Raises:
+            imaplib.IMAP4.abort: If the connection drops twice.
+            OSError: If the server cannot be reached.
+        """
+        expected_validity, _, uid = mail.native_id.partition(".")
+        with self._lock:
+            current_validity = self._run(self._select_inbox_for_write)
+            if not uid or current_validity != expected_validity:
+                self.store.log_action(
+                    mail.id,
+                    action,
+                    "failed",
+                    f"UIDVALIDITY changed from {expected_validity} to {current_validity}",
+                )
+                return None
+            return uid
+
+    def _select_inbox_for_write(self, connection: imaplib.IMAP4) -> str:
+        """Select the inbox read-write and read its UIDVALIDITY and keyword support.
+
+        Args:
+            connection: Live IMAP connection.
+
+        Returns:
+            The current UIDVALIDITY as text, or ``0`` when the server sent none.
+        """
+        connection.select("INBOX", readonly=False)
+        _, validity_values = connection.response("UIDVALIDITY")
+        _, permanent_values = connection.response("PERMANENTFLAGS")
+        self._custom_keywords = any(
+            isinstance(value, bytes) and b"\\*" in value for value in permanent_values or []
+        )
+        return validity_values[0].decode() if validity_values and validity_values[0] else "0"
+
+    def _mutate(
+        self,
+        mail: MailItem,
+        action: str,
+        operation: Callable[[imaplib.IMAP4, str], tuple[Literal["ok", "failed", "skipped"], str]],
+    ) -> bool:
+        """Run a guarded mutation and log its outcome.
+
+        Provider and network errors never escape; they are logged as failed.
+
+        Args:
+            mail: Mail to change.
+            action: Action name for the action log.
+            operation: Receives the connection and the UID and returns the
+                status and detail to log.
+
+        Returns:
+            True when the operation reported ok, False otherwise.
+        """
+        with self._lock:
+            try:
+                uid = self._uid_for_write(mail, action)
+                if uid is None:
+                    return False
+                status, detail = self._run(lambda connection: operation(connection, uid))
+            except (imaplib.IMAP4.error, OSError) as error:
+                self.store.log_action(mail.id, action, "failed", str(error))
+                return False
+            self.store.log_action(mail.id, action, status, detail)
+            return status == "ok"
 
     def label_category(self, mail: MailItem, category: Category) -> bool:
-        """Mark a mail with its category.
+        """Mark a mail with a ``$Pigeon_<Category>`` keyword when the server allows it.
 
         Args:
             mail: Mail to label.
             category: Category to apply.
 
         Returns:
-            True on success.
-
-        Raises:
-            NotImplementedError: Always, until the write side exists.
+            True on success, False when skipped or failed.
         """
-        raise NotImplementedError
+
+        def apply(
+            connection: imaplib.IMAP4, uid: str
+        ) -> tuple[Literal["ok", "failed", "skipped"], str]:
+            """Add the keyword to the message.
+
+            Args:
+                connection: Live IMAP connection.
+                uid: UID of the message.
+
+            Returns:
+                The status and detail to log.
+            """
+            if not self._custom_keywords:
+                return ("skipped", "server does not allow custom keywords")
+            _require_ok(
+                connection.uid("STORE", uid, "+FLAGS", f"($Pigeon_{category.title()})"), "STORE"
+            )
+            return ("ok", str(category))
+
+        return self._mutate(mail, "label_category", apply)
 
     def flag_important(self, mail: MailItem) -> bool:
-        """Flag a mail as important.
+        """Set the ``\\Flagged`` flag on a mail.
 
         Args:
             mail: Mail to flag.
 
         Returns:
-            True on success.
+            True on success, False on failure.
+        """
+
+        def apply(
+            connection: imaplib.IMAP4, uid: str
+        ) -> tuple[Literal["ok", "failed", "skipped"], str]:
+            """Add the flag to the message.
+
+            Args:
+                connection: Live IMAP connection.
+                uid: UID of the message.
+
+            Returns:
+                The status and detail to log.
+            """
+            _require_ok(connection.uid("STORE", uid, "+FLAGS", "(\\Flagged)"), "STORE")
+            return ("ok", "")
+
+        return self._mutate(mail, "flag_important", apply)
+
+    def _move_operation(
+        self, connection: imaplib.IMAP4, uid: str, folder: str | None, role: FolderRole
+    ) -> tuple[Literal["ok", "failed", "skipped"], str]:
+        """Move a message to a folder with the MOVE extension.
+
+        Args:
+            connection: Live IMAP connection.
+            uid: UID of the message in the selected inbox.
+            folder: Destination folder, or None when none is known.
+            role: Role of the destination, used in failure details.
+
+        Returns:
+            The status and detail to log.
+        """
+        if "MOVE" not in {str(capability).upper() for capability in connection.capabilities}:
+            return ("failed", "server does not support MOVE")
+        if folder is None:
+            return ("failed", f"no {role} folder")
+        _require_ok(connection.uid("MOVE", uid, _quote_folder(folder)), "MOVE")
+        return ("ok", "")
+
+    def trash(self, mail: MailItem) -> bool:
+        """Move a mail to the trash folder.
+
+        Args:
+            mail: Mail to trash.
+
+        Returns:
+            True on success, False on failure.
+        """
+        folder = self.resolve_folder("trash")
+        return self._mutate(
+            mail,
+            "trash",
+            lambda connection, uid: self._move_operation(connection, uid, folder, "trash"),
+        )
+
+    def _archive(self, mail: MailItem) -> bool:
+        """Move a mail to the archive folder, logging a skip when none exists.
+
+        Args:
+            mail: Mail to archive.
+
+        Returns:
+            True on success, False when skipped or failed.
+        """
+        folder = self.resolve_folder("archive")
+        if folder is None:
+            self.store.log_action(mail.id, "archive", "skipped", "no archive folder")
+            return False
+        return self._mutate(
+            mail,
+            "archive",
+            lambda connection, uid: self._move_operation(connection, uid, folder, "archive"),
+        )
+
+    def _send_smtp(self, message: EmailMessage) -> None:
+        """Send a message through the account's SMTP server.
+
+        Args:
+            message: The message to send.
+
+        Returns:
+            None.
 
         Raises:
-            NotImplementedError: Always, until the write side exists.
+            smtplib.SMTPException: If the server refuses the message.
+            OSError: If the server cannot be reached.
         """
-        raise NotImplementedError
+        with self._smtp_connect() as connection:
+            connection.send_message(message)
 
     def unsubscribe(self, mail: MailItem, allow_get: bool = False) -> bool:
-        """Unsubscribe from the sender of a mail and archive it.
+        """Unsubscribe from the sender of a mail, record it and archive the mail.
+
+        An archive failure does not undo the unsubscribe.
 
         Args:
             mail: Mail whose sender to unsubscribe from.
             allow_get: Whether a plain https GET is permitted.
 
         Returns:
-            True on success.
-
-        Raises:
-            NotImplementedError: Always, until the write side exists.
+            True when an unsubscribe method succeeded, False when skipped or failed.
         """
-        raise NotImplementedError
-
-    def trash(self, mail: MailItem) -> bool:
-        """Move a mail to the trash.
-
-        Args:
-            mail: Mail to trash.
-
-        Returns:
-            True on success.
-
-        Raises:
-            NotImplementedError: Always, until the write side exists.
-        """
-        raise NotImplementedError
+        try:
+            outcome = run_unsubscribe(
+                mail.list_unsubscribe,
+                self.http,
+                self._send_smtp,
+                allow_get,
+                from_address=self.account.address,
+            )
+        except (
+            httpx.HTTPError,
+            ValueError,
+            HeaderParseError,
+            smtplib.SMTPException,
+            OSError,
+        ) as error:
+            self.store.log_action(mail.id, "unsubscribe", "failed", str(error))
+            return False
+        if outcome.method is None:
+            self.store.log_action(mail.id, "unsubscribe", "skipped", outcome.skip_reason)
+            return False
+        self.store.mark_unsubscribed(mail.account_id, mail.from_addr)
+        self.store.log_action(mail.id, "unsubscribe", "ok", outcome.method)
+        self._archive(mail)
+        return True
 
     def create_draft(self, reply_to: MailItem, body: str) -> str | None:
-        """Save a reply draft without sending it.
+        """Append a reply draft to the drafts folder without sending it.
 
         Args:
             reply_to: Mail being answered.
             body: Plain-text reply body.
 
         Returns:
-            The draft id.
-
-        Raises:
-            NotImplementedError: Always, until the write side exists.
+            The Message-ID of the draft, or None on failure.
         """
-        raise NotImplementedError
+        folder = self.resolve_folder("drafts")
+        if folder is None:
+            self.store.log_action(reply_to.id, "create_draft", "failed", "no drafts folder")
+            return None
+        message = build_reply_message(reply_to, body, self.account.address)
+        message_id = make_msgid()
+        message["Message-ID"] = message_id
+        try:
+            _require_ok(
+                self._run(
+                    lambda connection: connection.append(
+                        _quote_folder(folder),
+                        "(\\Draft \\Seen)",
+                        imaplib.Time2Internaldate(self._now()),
+                        message.as_bytes(),
+                    )
+                ),
+                "APPEND",
+            )
+        except (imaplib.IMAP4.error, OSError) as error:
+            self.store.log_action(reply_to.id, "create_draft", "failed", str(error))
+            return None
+        self.store.log_action(reply_to.id, "create_draft", "ok", message_id)
+        return message_id
+
+
+def _require_ok(response: tuple, command: str) -> None:
+    """Raise when an IMAP response is not OK.
+
+    Args:
+        response: The ``(status, data)`` pair returned by imaplib.
+        command: Command name used in the error message.
+
+    Returns:
+        None.
+
+    Raises:
+        imaplib.IMAP4.error: If the status is not OK.
+    """
+    if response[0] != "OK":
+        raise imaplib.IMAP4.error(f"{command} refused: {response[1]}")
 
 
 def _header_text(message: Message, name: str) -> str | None:

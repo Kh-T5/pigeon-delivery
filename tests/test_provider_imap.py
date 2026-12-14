@@ -1,8 +1,12 @@
 """Tests for the IMAP provider read side, driven by a hand-written FakeImap."""
 
 import imaplib
+import smtplib
 from datetime import UTC, date, datetime
+from email import message_from_bytes
+from email.message import EmailMessage
 from pathlib import Path
+from typing import Self
 
 import httpx
 import pytest
@@ -10,6 +14,7 @@ import pytest
 from pigeon.accounts.model import Account, ImapSettings
 from pigeon.providers.imap import ImapProvider, imap_date
 from pigeon.store import Store
+from pigeon.swarm.schema import Category, MailItem, UnsubscribeInfo
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 
@@ -59,6 +64,12 @@ class FakeImap:
         search_results: SEARCH result by searched address.
         selected: Currently selected mailbox.
         failures: Number of upcoming uid calls that raise an abort.
+        capabilities: Capability names advertised by the server.
+        permanent_flags: Raw PERMANENTFLAGS response value.
+        uidvalidity: UIDVALIDITY currently reported by the server.
+        stores: Recorded STORE calls as (uid, mode, flags).
+        moves: Recorded MOVE calls as (uid, folder).
+        appends: Recorded APPEND calls as (mailbox, flags, raw message).
     """
 
     def __init__(self) -> None:
@@ -76,6 +87,12 @@ class FakeImap:
         self.search_results: dict[str, bytes] = {}
         self.selected: str = ""
         self.failures: int = 0
+        self.capabilities: tuple[str, ...] = ("IMAP4REV1", "MOVE")
+        self.permanent_flags: bytes = b"(\\Seen \\Flagged \\*)"
+        self.uidvalidity: bytes = b"777"
+        self.stores: list[tuple[str, str, str]] = []
+        self.moves: list[tuple[str, str]] = []
+        self.appends: list[tuple[str, str, bytes]] = []
 
     def select(self, mailbox: str, readonly: bool = False) -> tuple[str, list[bytes]]:
         """Record a select call.
@@ -91,8 +108,16 @@ class FakeImap:
         self.selects.append((self.selected, readonly))
         return ("OK", [b"1"])
 
+    def noop(self) -> tuple[str, list[bytes]]:
+        """Answer a NOOP.
+
+        Returns:
+            The OK response.
+        """
+        return ("OK", [b"done"])
+
     def response(self, code: str) -> tuple[str, list[bytes]]:
-        """Return the UIDVALIDITY response.
+        """Return the UIDVALIDITY or PERMANENTFLAGS response.
 
         Args:
             code: Response code name.
@@ -100,7 +125,26 @@ class FakeImap:
         Returns:
             The code and its values.
         """
-        return (code, [b"777"])
+        if code == "PERMANENTFLAGS":
+            return (code, [self.permanent_flags])
+        return (code, [self.uidvalidity])
+
+    def append(
+        self, mailbox: str, flags: str, date_time: str, message: bytes
+    ) -> tuple[str, list[bytes]]:
+        """Record an APPEND call.
+
+        Args:
+            mailbox: Destination mailbox, quoted.
+            flags: Flag list.
+            date_time: Internal date string.
+            message: Raw message bytes.
+
+        Returns:
+            The OK response.
+        """
+        self.appends.append((mailbox.strip('"'), flags, message))
+        return ("OK", [b"done"])
 
     def list(self, directory: str, pattern: str) -> tuple[str, list[bytes]]:
         """Return the configured LIST lines.
@@ -115,7 +159,7 @@ class FakeImap:
         return ("OK", self.list_lines)
 
     def uid(self, command: str, *arguments: str | None) -> tuple[str, list]:
-        """Answer SEARCH and FETCH commands.
+        """Answer SEARCH, FETCH, STORE and MOVE commands.
 
         Args:
             command: The UID subcommand.
@@ -130,6 +174,12 @@ class FakeImap:
         if self.failures:
             self.failures -= 1
             raise imaplib.IMAP4.abort("connection dropped")
+        if command == "STORE":
+            self.stores.append((str(arguments[0]), str(arguments[1]), str(arguments[2])))
+            return ("OK", [b"done"])
+        if command == "MOVE":
+            self.moves.append((str(arguments[0]), str(arguments[1]).strip('"')))
+            return ("OK", [b"done"])
         if command == "SEARCH":
             criteria = tuple(str(item) for item in arguments if item is not None)
             self.searches.append(criteria)
@@ -142,6 +192,58 @@ class FakeImap:
         raw = self.messages[uid]
         header = f"1 (UID {uid} FLAGS ({self.flags.get(uid, '')}) BODY[] {{{len(raw)}}}"
         return ("OK", [(header.encode(), raw), b")"])
+
+
+class FakeSmtp:
+    """Minimal smtplib stand-in that records sent messages.
+
+    Attributes:
+        sent: Messages passed to send_message.
+        error: Exception raised by send_message, if any.
+    """
+
+    def __init__(self) -> None:
+        """Create a fake that accepts every message.
+
+        Returns:
+            None.
+        """
+        self.sent: list[EmailMessage] = []
+        self.error: Exception | None = None
+
+    def __enter__(self) -> Self:
+        """Enter the connection context.
+
+        Returns:
+            This fake.
+        """
+        return self
+
+    def __exit__(self, *exception_details: object) -> None:
+        """Leave the connection context.
+
+        Args:
+            exception_details: Exception type, value and traceback.
+
+        Returns:
+            None.
+        """
+
+    def send_message(self, message: EmailMessage) -> None:
+        """Record a message or raise the configured error.
+
+        Args:
+            message: Message to send.
+
+        Returns:
+            None.
+
+        Raises:
+            Exception: The configured error, when set.
+        """
+        if self.error is not None:
+            raise self.error
+        self.sent.append(message)
 
 
 def make_account(**overrides: str | None) -> Account:
@@ -160,7 +262,10 @@ def make_account(**overrides: str | None) -> Account:
 
 
 def make_provider(
-    tmp_path: Path, fake: FakeImap, account: Account | None = None
+    tmp_path: Path,
+    fake: FakeImap,
+    account: Account | None = None,
+    smtp: FakeSmtp | None = None,
 ) -> tuple[ImapProvider, Store, list[int]]:
     """Build a provider over a fake server.
 
@@ -168,6 +273,7 @@ def make_provider(
         tmp_path: Temporary directory for the store.
         fake: The fake IMAP server.
         account: Account to serve, defaults to ``make_account()``.
+        smtp: Fake SMTP server, defaults to one that fails the test when used.
 
     Returns:
         The provider, its store and a list counting connection openings.
@@ -184,21 +290,31 @@ def make_provider(
         openings.append(1)
         return fake
 
-    def refuse_smtp() -> None:
+    def refuse_smtp() -> smtplib.SMTP:
         """Fail because SMTP is not used by the read side.
 
         Returns:
-            None.
+            Never returns.
 
         Raises:
             AssertionError: Always.
         """
         raise AssertionError("smtp must not be used")
 
+    def connect_smtp() -> smtplib.SMTP:
+        """Return the fake SMTP connection or refuse when none was given.
+
+        Returns:
+            The fake, typed as a connection.
+        """
+        if smtp is None:
+            return refuse_smtp()
+        return smtp
+
     provider = ImapProvider(
         account=account or make_account(),
         connect=connect,
-        smtp_connect=refuse_smtp,
+        smtp_connect=connect_smtp,
         store=store,
         http=httpx.Client(),
         body_limit=1000,
@@ -440,3 +556,330 @@ def test_reconnects_once_after_abort(tmp_path: Path) -> None:
     fake.failures = 2
     with pytest.raises(imaplib.IMAP4.abort):
         provider.fetch_recent(48, 10)
+
+
+def build_inbox_mail(
+    provider: ImapProvider, unsubscribe: UnsubscribeInfo | None = None
+) -> MailItem:
+    """Fetch the single inbox mail of a fake server, optionally with unsubscribe info.
+
+    Args:
+        provider: Provider over a fake holding one message with UID 42.
+        unsubscribe: Unsubscribe targets to attach to the mail.
+
+    Returns:
+        The fetched mail.
+    """
+    mail = provider.fetch_recent(48, 10)[0]
+    return mail.model_copy(update={"list_unsubscribe": unsubscribe})
+
+
+def single_mail_fake() -> FakeImap:
+    """Build a fake server holding one message with UID 42.
+
+    Returns:
+        The fake, with Sent, Trash, Drafts and Archive special-use folders.
+    """
+    fake = FakeImap()
+    fake.messages[42] = build_message()
+    fake.list_lines = [
+        b'(\\Trash) "/" "Trash"',
+        b'(\\Drafts) "/" "Drafts"',
+        b'(\\Archive) "/" "Archive"',
+    ]
+    return fake
+
+
+def test_flag_important_sets_flagged(tmp_path: Path) -> None:
+    """The mail gets the Flagged flag and the action is logged ok.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.flag_important(mail) is True
+    assert fake.stores == [("42", "+FLAGS", "(\\Flagged)")]
+    assert ("INBOX", False) in fake.selects
+    assert store.list_actions()[0].action == "flag_important"
+    assert store.list_actions()[0].status == "ok"
+
+
+def test_label_category_uses_keyword_when_permitted(tmp_path: Path) -> None:
+    """A server accepting custom keywords receives the Pigeon keyword.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, _, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.label_category(mail, Category.newsletter) is True
+    assert fake.stores == [("42", "+FLAGS", "($Pigeon_Newsletter)")]
+
+
+def test_label_category_skipped_without_custom_keywords(tmp_path: Path) -> None:
+    """A server without custom keywords gets nothing and the skip is logged.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    fake.permanent_flags = b"(\\Seen \\Flagged)"
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.label_category(mail, Category.work) is False
+    assert fake.stores == []
+    action = store.list_actions()[0]
+    assert action.status == "skipped"
+    assert "custom keywords" in action.detail
+
+
+def test_trash_moves_to_trash_folder(tmp_path: Path) -> None:
+    """Trash uses MOVE towards the discovered trash folder.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.trash(mail) is True
+    assert fake.moves == [("42", "Trash")]
+    assert store.list_actions()[0].status == "ok"
+
+
+def test_mutation_refused_after_uidvalidity_change(tmp_path: Path) -> None:
+    """No message is touched when the server renumbered the mailbox.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    fake.uidvalidity = b"778"
+    assert provider.trash(mail) is False
+    assert provider.flag_important(mail) is False
+    assert provider.label_category(mail, Category.work) is False
+    assert fake.moves == []
+    assert fake.stores == []
+    actions = store.list_actions()
+    assert len(actions) == 3
+    assert all(action.status == "failed" and "UIDVALIDITY" in action.detail for action in actions)
+
+
+def test_trash_without_move_capability_fails(tmp_path: Path) -> None:
+    """Without the MOVE capability nothing is moved and the failure is logged.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    fake.capabilities = ("IMAP4REV1",)
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.trash(mail) is False
+    assert fake.moves == []
+    assert store.list_actions()[0].status == "failed"
+
+
+def test_trash_without_trash_folder_fails(tmp_path: Path) -> None:
+    """A missing trash folder is a logged failure.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    fake.list_lines = []
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.trash(mail) is False
+    assert "trash folder" in store.list_actions()[0].detail
+
+
+def test_network_error_during_mutation_is_logged_not_raised(tmp_path: Path) -> None:
+    """Two aborts in a row become a failed action and a False result.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    fake.failures = 2
+    assert provider.flag_important(mail) is False
+    assert store.list_actions()[0].status == "failed"
+
+
+def test_prepare_connects_and_raises_on_failure(tmp_path: Path) -> None:
+    """Prepare opens the connection and propagates a rejected login.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, _, openings = make_provider(tmp_path, fake)
+    provider.prepare()
+    assert len(openings) == 1
+
+    def reject_login() -> imaplib.IMAP4:
+        """Fail like a rejected login.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            imaplib.IMAP4.error: Always.
+        """
+        raise imaplib.IMAP4.error("login rejected")
+
+    provider._connect = reject_login
+    provider._connection = None
+    with pytest.raises(imaplib.IMAP4.error):
+        provider.prepare()
+
+
+def test_create_draft_appends_with_draft_flag_from_account(tmp_path: Path) -> None:
+    """The draft lands in the drafts folder, from the account, and is never sent.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    message_id = provider.create_draft(mail, "Thanks!")
+    assert message_id is not None
+    mailbox, flags, raw = fake.appends[0]
+    assert mailbox == "Drafts"
+    assert flags == "(\\Draft \\Seen)"
+    draft = message_from_bytes(raw)
+    assert draft["From"] == "me@home.com"
+    assert draft["In-Reply-To"] == "<own@example.com>"
+    assert draft["Message-ID"] == message_id
+    assert store.list_actions()[0].action == "create_draft"
+
+
+def test_create_draft_without_drafts_folder_fails(tmp_path: Path) -> None:
+    """A missing drafts folder logs a failure and returns None.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    fake.list_lines = []
+    provider, store, _ = make_provider(tmp_path, fake)
+    mail = build_inbox_mail(provider)
+    assert provider.create_draft(mail, "Thanks!") is None
+    assert fake.appends == []
+    assert store.list_actions()[0].status == "failed"
+
+
+def test_unsubscribe_mailto_sends_via_smtp_from_account(tmp_path: Path) -> None:
+    """A mailto unsubscribe is sent over SMTP from the account address.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    smtp = FakeSmtp()
+    provider, _, _ = make_provider(tmp_path, fake, smtp=smtp)
+    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    assert provider.unsubscribe(mail) is True
+    assert len(smtp.sent) == 1
+    assert smtp.sent[0]["From"] == "me@home.com"
+    assert smtp.sent[0]["To"] == "unsub@example.com"
+
+
+def test_unsubscribe_marks_sender_for_this_account_and_archives(tmp_path: Path) -> None:
+    """Success records the sender for the account and moves the mail to the archive.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    provider, store, _ = make_provider(tmp_path, fake, smtp=FakeSmtp())
+    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    assert provider.unsubscribe(mail) is True
+    assert fake.moves == [("42", "Archive")]
+    assert store.was_unsubscribed("home", "bob@example.com") is True
+    assert {action.action for action in store.list_actions()} == {"unsubscribe", "archive"}
+
+
+def test_unsubscribe_without_archive_folder_logs_skipped_archive(tmp_path: Path) -> None:
+    """A missing archive folder skips the archive but keeps the unsubscribe.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    fake.list_lines = []
+    provider, store, _ = make_provider(tmp_path, fake, smtp=FakeSmtp())
+    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    assert provider.unsubscribe(mail) is True
+    archive = [action for action in store.list_actions() if action.action == "archive"]
+    assert archive[0].status == "skipped"
+
+
+def test_smtp_failure_logs_failed_and_returns_false(tmp_path: Path) -> None:
+    """An SMTP error is logged and nothing is recorded or archived.
+
+    Args:
+        tmp_path: Temporary directory.
+
+    Returns:
+        None.
+    """
+    fake = single_mail_fake()
+    smtp = FakeSmtp()
+    smtp.error = smtplib.SMTPException("relay denied")
+    provider, store, _ = make_provider(tmp_path, fake, smtp=smtp)
+    mail = build_inbox_mail(provider, UnsubscribeInfo(mailto="unsub@example.com"))
+    assert provider.unsubscribe(mail) is False
+    assert fake.moves == []
+    assert store.was_unsubscribed("home", "bob@example.com") is False
+    assert store.list_actions()[0].status == "failed"
