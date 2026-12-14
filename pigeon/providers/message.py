@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from typing import ClassVar
 from urllib.parse import unquote, urlsplit
 
-from pigeon.swarm.schema import UnsubscribeInfo
+from pigeon.swarm.schema import MailItem, UnsubscribeInfo
 
 _MAILTO_ADDRESS_PATTERN = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+$")
 _CONTROL_CHARACTER_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
@@ -158,4 +158,29 @@ def build_unsubscribe_message(mailto: str, from_address: str | None) -> EmailMes
         message["From"] = from_address
     message["Subject"] = "unsubscribe"
     message.set_content("")
+    return message
+
+
+def build_reply_message(reply_to: MailItem, body: str, from_address: str | None) -> EmailMessage:
+    """Build a reply draft message to a mail.
+
+    Args:
+        reply_to: The mail being answered.
+        body: Plain-text body of the reply.
+        from_address: Address of the account saving the draft, or None to omit From.
+
+    Returns:
+        The reply message, threaded through In-Reply-To and References when the
+        original has a Message-ID.
+    """
+    message = EmailMessage()
+    message["To"] = reply_to.from_addr
+    if from_address:
+        message["From"] = from_address
+    subject = reply_to.subject
+    message["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
+    if reply_to.message_id_header:
+        message["In-Reply-To"] = reply_to.message_id_header
+        message["References"] = reply_to.message_id_header
+    message.set_content(body)
     return message

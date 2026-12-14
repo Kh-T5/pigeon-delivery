@@ -3,11 +3,13 @@
 import pytest
 
 from pigeon.providers.message import (
+    build_reply_message,
     build_unsubscribe_message,
     html_to_text,
     normalize_address,
     parse_list_unsubscribe,
 )
+from tests.test_store import make_mail
 
 
 def test_normalize_address_lowercases_and_keeps_name() -> None:
@@ -114,3 +116,41 @@ def test_build_unsubscribe_message_sets_from_when_given() -> None:
     """
     message = build_unsubscribe_message("mailto:u@x.com", "me@example.com")
     assert message["From"] == "me@example.com"
+
+
+def test_build_reply_message_headers() -> None:
+    """The reply carries To, From, a Re: subject and threading headers.
+
+    Returns:
+        None.
+    """
+    mail = make_mail(subject="Q4", message_id_header="<abc@x>")
+    message = build_reply_message(mail, "thanks", "me@example.com")
+    assert message["To"] == mail.from_addr
+    assert message["From"] == "me@example.com"
+    assert message["Subject"] == "Re: Q4"
+    assert message["In-Reply-To"] == "<abc@x>"
+    assert message["References"] == "<abc@x>"
+    assert message.get_content().strip() == "thanks"
+
+
+def test_build_reply_message_keeps_existing_re_prefix() -> None:
+    """A subject already starting with re: is not prefixed again.
+
+    Returns:
+        None.
+    """
+    message = build_reply_message(make_mail(subject="RE: x"), "b", None)
+    assert message["Subject"] == "RE: x"
+    assert message["From"] is None
+
+
+def test_build_reply_message_without_message_id() -> None:
+    """Without a Message-ID there are no threading headers.
+
+    Returns:
+        None.
+    """
+    message = build_reply_message(make_mail(message_id_header=None), "b", None)
+    assert message["In-Reply-To"] is None
+    assert message["References"] is None

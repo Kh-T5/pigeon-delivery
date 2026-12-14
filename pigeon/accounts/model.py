@@ -6,6 +6,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from pigeon.swarm.schema import ACCOUNT_ID_PATTERN
+
 ProviderKind = Literal["gmail", "imap"]
 
 
@@ -46,7 +48,7 @@ class Account(BaseModel):
         imap: IMAP settings; required for the imap provider, forbidden for gmail.
     """
 
-    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
+    id: str = Field(pattern=ACCOUNT_ID_PATTERN)
     provider: ProviderKind
     address: str
     display_name: str = ""
