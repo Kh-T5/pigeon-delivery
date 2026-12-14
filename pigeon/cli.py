@@ -186,6 +186,9 @@ def _reauthorize_gmail(settings: Settings, account: Account) -> None:
         settings: Runtime settings.
         account: Registered Gmail account to authorize again.
 
+    Returns:
+        None.
+
     Raises:
         SystemExit: With a message naming both addresses when the signed-in address differs.
     """

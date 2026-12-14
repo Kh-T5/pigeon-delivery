@@ -204,6 +204,9 @@ def test_cli_auth_gmail_matching_address_replaces_token(
     Args:
         environment: Settings pointing at the temporary directory.
         fake_gmail_signin: Fake sign-in that reports `me@example.com`.
+
+    Returns:
+        None.
     """
     cli.main(["accounts", "add", "gmail", "work"])
     token_path: Path = environment.tokens_dir / "work.json"
@@ -226,6 +229,9 @@ def test_cli_auth_gmail_mismatch_keeps_old_token(
         capsys: Pytest output capture.
         environment: Settings pointing at the temporary directory.
         fake_gmail_signin: Fake sign-in whose reported address is changed by the test.
+
+    Returns:
+        None.
     """
     cli.main(["accounts", "add", "gmail", "work"])
     token_path: Path = environment.tokens_dir / "work.json"
@@ -252,6 +258,9 @@ def test_cli_auth_gmail_mismatch_without_previous_token_leaves_none(
     Args:
         environment: Settings pointing at the temporary directory.
         fake_gmail_signin: Fake sign-in whose reported address is changed by the test.
+
+    Returns:
+        None.
     """
     cli.main(["accounts", "add", "gmail", "work"])
     (environment.tokens_dir / "work.json").unlink()
@@ -272,6 +281,9 @@ def test_cli_auth_gmail_removes_stale_pending_token_and_cleans_up_on_error(
         monkeypatch: Pytest fixture used to make the profile call fail.
         environment: Settings pointing at the temporary directory.
         fake_gmail_signin: Fake sign-in that reports `me@example.com`.
+
+    Returns:
+        None.
     """
     cli.main(["accounts", "add", "gmail", "work"])
     token_path: Path = environment.tokens_dir / "work.json"

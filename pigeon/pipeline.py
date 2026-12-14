@@ -654,8 +654,8 @@ def _apply(
 
     With `providers` set, the provider of the mail's account is changed. When that account
     is not in `providers`, the decision is logged as a `skipped` `apply` action (once, not
-    again while that entry is still the newest for the mail) and nothing else happens. With `providers` None, nothing touches a mailbox. In a dry run each
-    would-be change is logged as a `skipped` action named
+    again while that entry is still the newest for the mail) and nothing else happens. With
+    `providers` None, nothing touches a mailbox. In a dry run each would-be change is logged as a `skipped` action named
     `dry-run: <action>`, and unsubscribes are logged the same way. The unsubscribe gate
     (`evaluate_unsubscribe`) decides between an automatic unsubscribe, an approval, or
     nothing. Delete candidates always become a `delete` approval. Senders already in
