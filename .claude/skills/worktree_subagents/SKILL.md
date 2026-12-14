@@ -1,6 +1,6 @@
 ---
-name: worktree
-description: Use when the user invokes /worktree, or hands over a written plan, spec or instructions for a feature or fix and wants it implemented in an isolated git worktree and shipped through a reviewed pull request.
+name: worktree_subagents
+description: Use when the user invokes /worktree_subagents, or hands over a plan or spec to implement in an isolated git worktree using parallel cheap subagents (haiku/sonnet workers, fresh-context reviewer) and ship it through a reviewed pull request. Prefer this over `worktree` inside this repo.
 ---
 
 # Worktree: plan → parallel cheap workers → PR → fresh review → merge
