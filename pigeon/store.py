@@ -771,6 +771,31 @@ class Store:
         self.db.commit()
 
     @_locked
+    def latest_action(self, mail_id: str) -> ActionRecord | None:
+        """Read the newest action log entry of one mail.
+
+        Args:
+            mail_id: The account-scoped mail id.
+
+        Returns:
+            The newest entry for the mail, or None when it has none.
+        """
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT * FROM action_log WHERE mail_id=? ORDER BY id DESC LIMIT 1", (mail_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return ActionRecord(
+            id=row["id"],
+            account_id=split_mail_id(row["mail_id"])[0],
+            mail_id=row["mail_id"],
+            action=row["action"],
+            status=row["status"],
+            detail=row["detail"],
+            at=_parse_timestamp(row["at"]),
+        )
+
+    @_locked
     def list_actions(
         self, limit: int = 100, account_ids: list[str] | None = None
     ) -> list[ActionRecord]:

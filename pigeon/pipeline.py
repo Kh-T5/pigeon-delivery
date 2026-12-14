@@ -15,7 +15,7 @@ from pathlib import Path
 from pigeon.config import Settings
 from pigeon.policy import UnsubAction, evaluate_unsubscribe
 from pigeon.providers.base import MailProvider, ProviderSet
-from pigeon.store import Approval, Store
+from pigeon.store import ActionRecord, Approval, Store
 from pigeon.swarm.run import BatchRunner, ParsedBatch, SwarmAccountError
 from pigeon.swarm.schema import Decision, MailItem
 
@@ -653,8 +653,8 @@ def _apply(
     """Apply one decision: label, star, unsubscribe gate and delete approvals.
 
     With `providers` set, the provider of the mail's account is changed. When that account
-    is not in `providers`, the decision is logged as a `skipped` `apply` action and nothing
-    else happens. With `providers` None, nothing touches a mailbox. In a dry run each
+    is not in `providers`, the decision is logged as a `skipped` `apply` action (once, not
+    again while that entry is still the newest for the mail) and nothing else happens. With `providers` None, nothing touches a mailbox. In a dry run each
     would-be change is logged as a `skipped` action named
     `dry-run: <action>`, and unsubscribes are logged the same way. The unsubscribe gate
     (`evaluate_unsubscribe`) decides between an automatic unsubscribe, an approval, or
@@ -678,9 +678,16 @@ def _apply(
     if providers is not None:
         provider = providers.get(mail.account_id)
         if provider is None:
-            store.log_action(
-                mail.id, "apply", "skipped", f"account {mail.account_id} not available"
+            detail: str = f"account {mail.account_id} not available"
+            latest: ActionRecord | None = store.latest_action(mail.id)
+            already_logged: bool = (
+                latest is not None
+                and latest.action == "apply"
+                and latest.status == "skipped"
+                and latest.detail == detail
             )
+            if not already_logged:
+                store.log_action(mail.id, "apply", "skipped", detail)
             return False
 
     def plan(action: str) -> None:

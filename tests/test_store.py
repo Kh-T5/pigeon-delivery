@@ -215,6 +215,35 @@ def test_actions_log(store: Store) -> None:
     assert len(store.list_actions(limit=1)) == 1
 
 
+def test_latest_action_is_none_without_entries(store: Store) -> None:
+    """A mail with no action log entry has no latest action.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    assert store.latest_action("work:m1") is None
+
+
+def test_latest_action_returns_newest_entry_of_the_mail(store: Store) -> None:
+    """The newest entry of the requested mail is returned, ignoring other mails.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    store.log_action("work:m1", "label", "ok", "first")
+    store.log_action("work:m1", "apply", "skipped", "second")
+    store.log_action("home:m2", "apply", "failed", "other mail")
+    latest: ActionRecord | None = store.latest_action("work:m1")
+    assert latest is not None
+    assert (latest.action, latest.status, latest.detail) == ("apply", "skipped", "second")
+
+
 def test_sent_cache_is_global_by_address(store: Store) -> None:
     """The sent cache stores and overwrites one answer per address.
 

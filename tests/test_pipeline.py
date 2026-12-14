@@ -1551,6 +1551,47 @@ def test_missing_provider_leaves_decision_unapplied_then_replays(store: Store) -
     assert ("unsub", "home:m09", False) in full_fleet["home"].calls
 
 
+def test_unavailable_account_is_logged_once_across_runs(store: Store) -> None:
+    """Repeated live runs log the not-available skip once and keep the decision unapplied.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    partial_fleet: Fleet = Fleet(store)
+    del partial_fleet["home"]
+    for fetch in (load_fetch(), empty_fetch(), empty_fetch()):
+        run_pipeline(
+            settings=Settings(),
+            fetch=fetch,
+            swarm=FakeSwarm(),
+            store=store,
+            providers=partial_fleet,
+            dry_run=False,
+        )
+    skipped_rows: list[str] = [
+        action.detail
+        for action in store.list_actions(limit=1000)
+        if action.mail_id == "home:m09" and action.detail == "account home not available"
+    ]
+    assert len(skipped_rows) == 1
+    unapplied: set[str] = {mail.id for mail, _ in store.list_unapplied_decisions()}
+    assert "home:m09" in unapplied
+    full_fleet: Fleet = Fleet(store)
+    run_pipeline(
+        settings=Settings(),
+        fetch=empty_fetch(),
+        swarm=FakeSwarm(),
+        store=store,
+        providers=full_fleet,
+        dry_run=False,
+    )
+    assert store.list_unapplied_decisions() == []
+    assert ("unsub", "home:m09", False) in full_fleet["home"].calls
+
+
 def test_prepare_failure_skips_only_that_account(store: Store) -> None:
     """A provider whose prepare raises is skipped while the others still apply.
 
