@@ -7,6 +7,8 @@ Conventions:
 - Dates are ISO 8601 with a timezone, e.g. `2026-12-09T07:00:12.345678Z`.
 - Error bodies are `{"detail": "..."}` (FastAPI). Malformed requests return `422`.
 - `run_id` is a string (a 32-character hex id).
+- Mail ids are account-scoped: `<account_id>:<native_id>`, for example `work:18c2f`. The colon is path-safe and the id is used as-is in paths such as `/mails/work:18c2f`. `account_id` matches `^[a-z0-9][a-z0-9-]{0,31}$`.
+- `?account=` is a repeatable query filter (`?account=work&account=home`) on `GET /digest/today`, `GET /mails`, `GET /approvals` and `GET /actions`. An unknown account id matches nothing and is not an error, because the mails of a removed account stay filterable.
 - `503` on an endpoint that needs Gmail or the swarm means setup is incomplete: `"run `pigeon auth` first"` (no Gmail token, or the token expired or was revoked and cannot be refreshed; the server never opens the sign-in itself) or `"run `pigeon provision` first"`. Read-only endpoints and rejecting an approval never need either.
 
 ## Shared shapes
@@ -15,7 +17,7 @@ Conventions:
 
 ```json
 {
-  "mail_id": "m1", "category": "work", "priority": 90, "flag_today": true,
+  "mail_id": "work:m1", "category": "work", "priority": 90, "flag_today": true,
   "needs_reply": true, "priority_reason": "Boss asks for an answer by Friday",
   "summary": "Q4 budget question", "triage_ad_confidence": 0.0,
   "verifier_ad_confidence": null, "delete_candidate": false, "delete_reason": null
@@ -24,11 +26,11 @@ Conventions:
 
 `category` is one of `personal, work, transactional, notification, newsletter, ad, other`.
 
-`MailOut` (mail without `body`, plus its decision, `null` when undecided):
+`MailOut` (mail without `body` and without the provider `native_id`, plus its decision, `null` when undecided):
 
 ```json
 {
-  "id": "m1", "thread_id": "t1", "from_name": "Ann", "from_addr": "ann@example.com",
+  "id": "work:m1", "account_id": "work", "thread_id": "t1", "from_name": "Ann", "from_addr": "ann@example.com",
   "to": ["me@example.com"], "cc": [], "subject": "Q4 budget",
   "date": "2026-12-08T09:00:00Z", "snippet": "Can you confirm...", "labels": ["INBOX"],
   "message_id_header": "<abc@mail.example.com>",
@@ -47,7 +49,7 @@ Conventions:
 
 ```json
 {
-  "id": 7, "mail_id": "m3", "kind": "delete", "reasons": ["stale build notification"],
+  "id": 7, "mail_id": "work:m3", "account_id": "work", "kind": "delete", "reasons": ["stale build notification"],
   "status": "pending", "created_at": "2026-12-09T07:00:12Z", "resolved_at": null
 }
 ```
@@ -58,18 +60,30 @@ Conventions:
 
 ```json
 {
-  "id": 41, "mail_id": "m3", "action": "trash", "status": "ok", "detail": "",
+  "id": 41, "mail_id": "work:m3", "account_id": "work", "action": "trash", "status": "ok", "detail": "",
   "at": "2026-12-09T07:05:00Z"
 }
 ```
 
 `status` is `ok`, `failed` or `skipped`.
 
+`AccountOut` (no secrets and no IMAP settings):
+
+```json
+{"id": "work", "provider": "gmail", "address": "me@example.com", "display_name": "Work"}
+```
+
+`provider` is `gmail` or `imap`.
+
 ## Endpoints
 
-### GET /digest/today
+### GET /accounts
 
-The digest of the latest run that has finished (a run still in progress is skipped), and the mails flagged for today whose date falls in the last `max(lookback_hours, 24)` hours, highest priority first. A run that found no new mail stores the digest `"No new mail since the last run."`.
+The registered accounts in registry order. Read-only: accounts are managed with `pigeon accounts add|list|auth|remove`. Response: `[AccountOut]`. Errors: `503` the account registry file is invalid.
+
+### GET /digest/today?account=
+
+The digest of the latest run that has finished (a run still in progress is skipped), and the mails flagged for today whose date falls in the last `max(lookback_hours, 24)` hours, highest priority first. `account` (repeatable) filters `flagged`, not the digest text. A run that found no new mail stores the digest `"No new mail since the last run."`.
 
 ```json
 {
@@ -82,15 +96,15 @@ The digest of the latest run that has finished (a run still in progress is skipp
 
 Errors: `404` no finished run yet.
 
-### GET /mails?flagged=&category=
+### GET /mails?flagged=&category=&account=
 
-Both query parameters are optional. `flagged` is `true` or `false`; `category` is one of the categories above. Decided mails come first by priority descending, then undecided mails, newest first. Response: `[MailOut]`. Errors: `422` for an invalid `flagged` or `category`.
+All query parameters are optional. `flagged` is `true` or `false`; `category` is one of the categories above. Decided mails come first by priority descending, then undecided mails, newest first. Response: `[MailOut]`. Errors: `422` for an invalid `flagged` or `category`.
 
 ### GET /mails/{id}
 
 Response: `MailDetailOut`. Errors: `404` unknown mail.
 
-### GET /approvals
+### GET /approvals?account=
 
 Pending approvals, oldest first. Response: `[Approval]`.
 
@@ -100,7 +114,7 @@ Request: `{"approve": true}`. Approving runs the action in Gmail (trash or unsub
 
 Response: the updated `Approval`, e.g. `"status": "done"`, `"rejected"` or `"failed"`.
 
-Errors: `404` unknown approval, `409` approval is not pending, `503` Gmail not set up (approve only).
+Errors: `404` unknown approval, `409` approval is not pending, `503` the account of the mail is not set up or was removed (approve only; the approval stays `pending`).
 
 ### POST /approvals/batch
 
@@ -124,7 +138,7 @@ Response, one entry per id, same order:
 
 `error` is `"not found"`, `"not pending"`, or another message (for example the `503` detail when Gmail is not set up).
 
-### GET /actions?limit=
+### GET /actions?limit=&account=
 
 Action log, newest first. `limit` defaults to 100 (1 to 1000). Response: `[ActionRecord]`. Errors: `422` for an out-of-range `limit`.
 
@@ -144,11 +158,14 @@ A dry run never changes the server state. It takes no Gmail actions, and its mai
 {
   "run_id": "9f1c...e2", "processed": 38, "flagged": 5, "auto_unsubscribed": 2,
   "approvals_added": 4, "undecided": 0, "digest": "# Today\n...",
-  "dry_run_store": "dry_runs/20261210T093000Z-1a2b3c4d.db", "status": "ok"
+  "dry_run_store": "dry_runs/20261210T093000Z-1a2b3c4d.db", "status": "ok",
+  "accounts": {"work": "ok", "home": "AuthRequired: token expired"}
 }
 ```
 
 `status` is the run's final status: `ok` (every batch ran, nothing undecided), `partial` (some mails left undecided, retried next run) or `failed` (the run was stopped, for example by an Anthropic credit, authentication or permission error; `digest` then starts with `Run stopped:`).
+
+`accounts` maps each account id to `ok` or the reason it had a problem (for example a failed login). A run fetches all accounts in parallel; one failing account makes the run `partial` and never blocks the others.
 
 `dry_run_store` is a string: the path of the dry-run database file for a dry run, and `""` for a live run.
 
@@ -166,18 +183,18 @@ Errors: `404` unknown mail, `503` swarm not provisioned.
 
 ### POST /mails/{id}/draft
 
-Saves a reply as a Gmail draft. Never sends.
+Saves a reply as a draft in the chosen account. Never sends.
 
-Request: `{"body": "Thanks, Friday works."}`
+Request: `{"body": "Thanks, Friday works.", "account_id": "home"}`. `account_id` is optional and defaults to the account of the mail. A draft saved in another account has that account's address as `From`, carries `In-Reply-To` and `References` of the original, and has no provider thread id.
 
-Response: `{"draft_id": "r-123456"}`
+Response: `{"draft_id": "r-123456", "account_id": "home"}`
 
-Errors: `404` unknown mail, `502` Gmail failed to create the draft, `503` Gmail not set up.
+Errors: `404` unknown mail, `422` `account_id` is not in the registry (`"unknown account <id>"`), `502` the provider failed to create the draft, `503` the account is not authorized.
 
 ## Answers to the app's open questions
 
-- `MailOut`: yes, exactly the `MailItem` fields without `body`, plus `decision` (`Decision` object or `null`). It also carries `message_id_header`, `list_unsubscribe` and `signals`; the app may ignore them. `MailDetailOut` adds `body`.
-- `ActionRecord`: fields are `id`, `mail_id`, `action`, `status`, `detail` and `at`. The date is `at`.
+- `MailOut`: yes, the `MailItem` fields without `body` and `native_id`, with `account_id`, plus `decision` (`Decision` object or `null`). It also carries `message_id_header`, `list_unsubscribe` and `signals`; the app may ignore them. `MailDetailOut` adds `body`.
+- `ActionRecord`: fields are `id`, `mail_id`, `account_id`, `action`, `status`, `detail` and `at`. The date is `at`.
 - Dates are ISO 8601 with a timezone (UTC).
 - There is no server-side `needs_reply` filter. The app filters `GET /mails` on `decision.needs_reply`.
 - An unknown `category` is never sent; the value is always one of the seven listed above.

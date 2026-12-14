@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -75,8 +75,45 @@ class Deps:
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
-class MailOut(BaseModel):
+class AccountOut(BaseModel):
+    """A registered account as the API shows it, without connection settings.
+
+    Attributes:
+        id: Account identifier.
+        provider: Provider kind, `gmail` or `imap`.
+        address: Mailbox address.
+        display_name: Human-readable name, possibly empty.
+    """
+
     id: str
+    provider: str
+    address: str
+    display_name: str
+
+
+class MailOut(BaseModel):
+    """A mail without its body, plus its decision.
+
+    Attributes:
+        id: Account-scoped mail id, `<account_id>:<native_id>`.
+        account_id: Id of the owning account.
+        thread_id: Provider thread id.
+        from_name: Sender display name.
+        from_addr: Sender address.
+        to: Recipients.
+        cc: Copy recipients.
+        subject: Subject line.
+        date: Date of the mail.
+        snippet: Short preview.
+        labels: Provider labels.
+        message_id_header: The Message-ID header, when present.
+        list_unsubscribe: Parsed List-Unsubscribe data, when present.
+        signals: Facts computed from the mailbox.
+        decision: The swarm decision, or None when undecided.
+    """
+
+    id: str
+    account_id: str
     thread_id: str
     from_name: str
     from_addr: str
@@ -93,6 +130,12 @@ class MailOut(BaseModel):
 
 
 class MailDetailOut(MailOut):
+    """A mail with its body.
+
+    Attributes:
+        body: Full text of the mail.
+    """
+
     body: str
 
 
@@ -128,15 +171,40 @@ class ChatIn(BaseModel):
 
 
 class DraftIn(BaseModel):
+    """Request to save a reply draft.
+
+    Attributes:
+        body: The reply text.
+        account_id: Account that receives the draft, defaulting to the mail's own account.
+    """
+
     body: str
+    account_id: str | None = None
 
 
 class DraftOut(BaseModel):
+    """Result of saving a draft.
+
+    Attributes:
+        draft_id: Provider draft id.
+        account_id: Account the draft was saved in.
+    """
+
     draft_id: str
+    account_id: str
 
 
 def _mail_out(mail: MailItem, decision: Decision | None) -> MailOut:
-    return MailOut(**mail.model_dump(exclude={"body"}), decision=decision)
+    """Convert a mail and its decision to the API shape.
+
+    Args:
+        mail: The mail.
+        decision: Its decision, or None.
+
+    Returns:
+        The mail without body and native id.
+    """
+    return MailOut(**mail.model_dump(exclude={"body", "native_id"}), decision=decision)
 
 
 def create_app(deps: Deps) -> FastAPI:
@@ -198,9 +266,29 @@ def create_app(deps: Deps) -> FastAPI:
             raise ValueError(f"approval {approval_id} is already {approval.status}")
         return resolve_approval(store, deps.provider_for, approval_id, approve)
 
+    @app.get("/accounts", response_model=list[AccountOut])
+    def get_accounts() -> list[AccountOut]:
+        """List the registered accounts in registry order, without connection settings.
+
+        Returns:
+            The accounts.
+        """
+        return [
+            AccountOut(
+                id=account.id,
+                provider=account.provider,
+                address=account.address,
+                display_name=account.display_name,
+            )
+            for account in deps.accounts()
+        ]
+
     @app.get("/digest/today", response_model=DigestOut)
-    def digest_today() -> DigestOut:
+    def digest_today(account: Annotated[list[str] | None, Query()] = None) -> DigestOut:
         """Return the digest of the latest finished run with today's flagged mails.
+
+        Args:
+            account: Repeatable account ids; filters the flagged mails, not the digest text.
 
         Returns:
             The digest.
@@ -214,26 +302,33 @@ def create_app(deps: Deps) -> FastAPI:
         since: datetime = deps.now() - timedelta(hours=max(deps.settings.lookback_hours, 24))
         flagged: list[MailOut] = [
             _mail_out(mail, decision)
-            for mail, decision in store.list_mails(flagged=True, since=since)
+            for mail, decision in store.list_mails(flagged=True, since=since, account_ids=account)
         ]
         return DigestOut(
             run_id=run.id, finished_at=run.finished_at, digest=run.digest, flagged=flagged
         )
 
     @app.get("/mails", response_model=list[MailOut])
-    def list_mails(flagged: bool | None = None, category: Category | None = None) -> list[MailOut]:
+    def list_mails(
+        flagged: bool | None = None,
+        category: Category | None = None,
+        account: Annotated[list[str] | None, Query()] = None,
+    ) -> list[MailOut]:
         """List mails, optionally filtered.
 
         Args:
             flagged: Keep only flagged (or only unflagged) mails.
             category: Keep only mails of this category.
+            account: Repeatable account ids; an unknown id matches nothing.
 
         Returns:
             The matching mails with their decisions.
         """
         return [
             _mail_out(mail, decision)
-            for mail, decision in store.list_mails(flagged=flagged, category=category)
+            for mail, decision in store.list_mails(
+                flagged=flagged, category=category, account_ids=account
+            )
         ]
 
     @app.get("/mails/{mail_id}", response_model=MailDetailOut)
@@ -247,16 +342,21 @@ def create_app(deps: Deps) -> FastAPI:
             The mail detail.
         """
         mail: MailItem = need_mail(mail_id)
-        return MailDetailOut(**mail.model_dump(), decision=store.get_decision(mail_id))
+        return MailDetailOut(
+            **mail.model_dump(exclude={"native_id"}), decision=store.get_decision(mail_id)
+        )
 
     @app.get("/approvals", response_model=list[Approval])
-    def list_approvals() -> list[Approval]:
+    def list_approvals(account: Annotated[list[str] | None, Query()] = None) -> list[Approval]:
         """List the pending approvals.
+
+        Args:
+            account: Repeatable account ids; an unknown id matches nothing.
 
         Returns:
             The approvals.
         """
-        return store.list_approvals()
+        return store.list_approvals(account_ids=account)
 
     @app.post("/approvals/batch", response_model=list[BatchItemOut])
     def batch_approvals(body: BatchIn) -> list[BatchItemOut]:
@@ -307,16 +407,19 @@ def create_app(deps: Deps) -> FastAPI:
             raise HTTPException(409, str(error.args[0])) from error
 
     @app.get("/actions", response_model=list[ActionRecord])
-    def list_actions(limit: int = Query(100, ge=1, le=1000)) -> list[ActionRecord]:
+    def list_actions(
+        limit: int = Query(100, ge=1, le=1000), account: Annotated[list[str] | None, Query()] = None
+    ) -> list[ActionRecord]:
         """List the latest logged actions.
 
         Args:
             limit: Maximum number of records.
+            account: Repeatable account ids; an unknown id matches nothing.
 
         Returns:
             The records, newest first.
         """
-        return store.list_actions(limit)
+        return store.list_actions(limit, account_ids=account)
 
     @app.post("/runs", response_model=RunSummary)
     async def post_runs(body: RunIn) -> RunSummary:
@@ -388,22 +491,27 @@ def create_app(deps: Deps) -> FastAPI:
 
     @app.post("/mails/{mail_id}/draft", response_model=DraftOut)
     def draft(mail_id: str, body: DraftIn) -> DraftOut:
-        """Save a reply draft in the account of the mail. Nothing is sent.
+        """Save a reply draft in a chosen account, by default the account of the mail.
+
+        Nothing is sent.
 
         Args:
             mail_id: Account-scoped mail id.
-            body: The reply text.
+            body: The reply text and the optional target account id.
 
         Returns:
-            The provider draft id.
+            The provider draft id and the account that holds it.
 
         Raises:
-            HTTPException: 404 for an unknown mail, the error of an unavailable account, or
-                502 when the provider fails.
+            HTTPException: 404 for an unknown mail, 422 for an account not in the registry,
+                503 when the account has no authorization, 502 when the provider fails.
         """
         mail: MailItem = need_mail(mail_id)
+        target_account_id: str = body.account_id or mail.account_id
+        if target_account_id not in {account.id for account in deps.accounts()}:
+            raise HTTPException(422, f"unknown account {target_account_id}")
         try:
-            provider: MailProvider = deps.provider_for(mail.account_id)
+            provider: MailProvider = deps.provider_for(target_account_id)
             draft_id: str | None = save_draft(provider, mail, body.body)
         except HTTPException:
             raise
@@ -412,7 +520,7 @@ def create_app(deps: Deps) -> FastAPI:
             raise HTTPException(502, f"draft failed: {error}") from error
         if draft_id is None:
             raise HTTPException(502, "draft failed")
-        return DraftOut(draft_id=draft_id)
+        return DraftOut(draft_id=draft_id, account_id=target_account_id)
 
     return app
 

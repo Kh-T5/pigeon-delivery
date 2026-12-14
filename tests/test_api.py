@@ -504,7 +504,7 @@ def test_draft_saved(client, store):
     seed(store)
     r = client.post("/mails/work:m1/draft", json={"body": "Thanks"})
     assert r.status_code == 200
-    assert r.json() == {"draft_id": "d1"}
+    assert r.json() == {"draft_id": "d1", "account_id": "work"}
     assert client.post("/mails/nope/draft", json={"body": "x"}).status_code == 404
 
 
@@ -631,3 +631,290 @@ def test_untrusted_host_rejected(client):
     assert client.get("/approvals", headers={"host": "evil.example.com"}).status_code == 400
     assert client.get("/approvals", headers={"host": "127.0.0.1:8000"}).status_code == 200
     assert client.get("/approvals", headers={"host": "localhost:8000"}).status_code == 200
+
+
+TWO_ACCOUNTS: list[Account] = [
+    Account(id="work", provider="gmail", address="me@example.com", display_name="Work"),
+    Account(id="home", provider="gmail", address="home@example.com"),
+]
+
+
+def seed_two_accounts(store: Store) -> None:
+    """Store one flagged mail per account.
+
+    Args:
+        store: The store to fill.
+
+    Returns:
+        None.
+    """
+    store.upsert_mail(make_mail("work:m01", 9))
+    store.upsert_mail(make_mail("home:m02", 10))
+    run_id: str = store.start_run(False)
+    store.save_decision(run_id, make_decision("work:m01", "work", 40, True))
+    store.save_decision(run_id, make_decision("home:m02", "personal", 90, True))
+    store.finish_run(run_id, "done", "# Digest")
+
+
+@pytest.fixture
+def two_account_client(store: Store) -> TestClient:
+    """Build a client with two registered accounts and a distinct provider fake for each.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        The client.
+    """
+    fleet: dict[str, FakeActions] = {
+        "work": FakeActions(draft_id="work-draft"),
+        "home": FakeActions(draft_id="home-draft"),
+    }
+    deps: Deps = make_deps(
+        store,
+        accounts=lambda: TWO_ACCOUNTS,
+        providers=lambda: (fleet, {}),
+        provider_for=lambda account_id: fleet[account_id],
+    )
+    seed_two_accounts(store)
+    return TestClient(create_app(deps))
+
+
+def test_mail_out_has_account_id_not_native_id(two_account_client: TestClient) -> None:
+    """Mail lists and details carry the account id and hide the native id.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    listed: dict[str, Any] = two_account_client.get("/mails").json()[0]
+    detail: dict[str, Any] = two_account_client.get("/mails/home:m02").json()
+    assert listed["account_id"] == "home"
+    assert "native_id" not in listed
+    assert detail["account_id"] == "home"
+    assert "native_id" not in detail
+
+
+def test_get_mail_with_colon_id(two_account_client: TestClient) -> None:
+    """A mail id with a colon is used as-is in the path.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    response = two_account_client.get("/mails/work:m01")
+    assert response.status_code == 200
+    assert response.json()["id"] == "work:m01"
+
+
+def test_list_mails_repeated_account_filter(two_account_client: TestClient) -> None:
+    """The account filter is repeatable and an unknown id matches nothing.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    both = two_account_client.get("/mails", params=[("account", "work"), ("account", "home")])
+    only_home = two_account_client.get("/mails", params=[("account", "home")])
+    unknown = two_account_client.get("/mails", params=[("account", "gone")])
+    assert {mail["id"] for mail in both.json()} == {"work:m01", "home:m02"}
+    assert [mail["id"] for mail in only_home.json()] == ["home:m02"]
+    assert unknown.status_code == 200
+    assert unknown.json() == []
+
+
+def test_digest_flagged_filtered_by_account(two_account_client: TestClient) -> None:
+    """The account filter narrows the flagged mails and keeps the digest text.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    body: dict[str, Any] = two_account_client.get("/digest/today", params={"account": "work"}).json()
+    assert [mail["id"] for mail in body["flagged"]] == ["work:m01"]
+    assert body["digest"] == "# Digest"
+
+
+def test_approvals_and_actions_filter_and_expose_account(
+    two_account_client: TestClient, store: Store
+) -> None:
+    """Approvals and actions expose the account id and accept the account filter.
+
+    Args:
+        two_account_client: Client over two accounts.
+        store: The store behind the client.
+
+    Returns:
+        None.
+    """
+    store.add_approval("work:m01", "delete", ["stale"])
+    store.add_approval("home:m02", "delete", ["stale"])
+    store.log_action("work:m01", "trash", "ok")
+    store.log_action("home:m02", "trash", "ok")
+    approvals = two_account_client.get("/approvals", params={"account": "home"}).json()
+    actions_log = two_account_client.get("/actions", params={"account": "work"}).json()
+    assert [item["account_id"] for item in approvals] == ["home"]
+    assert [item["account_id"] for item in actions_log] == ["work"]
+    assert len(two_account_client.get("/approvals").json()) == 2
+
+
+def test_get_accounts_has_no_secret_fields(two_account_client: TestClient) -> None:
+    """The accounts route lists the registry in order without connection settings.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    response = two_account_client.get("/accounts")
+    assert response.status_code == 200
+    assert set(response.json()[0]) == {"id", "provider", "address", "display_name"}
+    assert [account["id"] for account in response.json()] == ["work", "home"]
+
+
+def test_draft_defaults_to_mail_account(two_account_client: TestClient) -> None:
+    """Without an account id the draft goes to the account of the mail.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    response = two_account_client.post("/mails/home:m02/draft", json={"body": "Hi"})
+    assert response.json() == {"draft_id": "home-draft", "account_id": "home"}
+
+
+def test_draft_from_other_account(two_account_client: TestClient) -> None:
+    """A chosen account receives the draft of a mail of another account.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    response = two_account_client.post(
+        "/mails/work:m01/draft", json={"body": "Hi", "account_id": "home"}
+    )
+    assert response.json() == {"draft_id": "home-draft", "account_id": "home"}
+
+
+def test_draft_unknown_account_is_422(two_account_client: TestClient) -> None:
+    """An account id outside the registry is a 422.
+
+    Args:
+        two_account_client: Client over two accounts.
+
+    Returns:
+        None.
+    """
+    response = two_account_client.post(
+        "/mails/work:m01/draft", json={"body": "Hi", "account_id": "gone"}
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "unknown account gone"
+
+
+def test_draft_account_without_auth_is_503(store: Store) -> None:
+    """A registered account without authorization gives 503.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+
+    def unauthorized(account_id: str) -> NoReturn:
+        """Fail like an account that needs authorization.
+
+        Args:
+            account_id: Ignored.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            HTTPException: Always, with status 503.
+        """
+        raise HTTPException(503, "run `pigeon accounts auth` first")
+
+    seed_two_accounts(store)
+    deps: Deps = make_deps(store, accounts=lambda: TWO_ACCOUNTS, provider_for=unauthorized)
+    response = TestClient(create_app(deps)).post(
+        "/mails/work:m01/draft", json={"body": "Hi", "account_id": "home"}
+    )
+    assert response.status_code == 503
+
+
+def test_approve_for_removed_account_is_503_and_stays_pending(store: Store) -> None:
+    """Approving an approval of a removed account gives 503 and leaves it pending.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+
+    def removed(account_id: str) -> NoReturn:
+        """Fail like an account that is no longer registered.
+
+        Args:
+            account_id: The account id asked for.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            HTTPException: Always, with status 503.
+        """
+        raise HTTPException(503, f"account {account_id} is not available")
+
+    seed_two_accounts(store)
+    approval_id: int = store.add_approval("home:m02", "delete", ["stale"])
+    deps: Deps = make_deps(store, provider_for=removed)
+    client: TestClient = TestClient(create_app(deps))
+    response = client.post(f"/approvals/{approval_id}", json={"approve": True})
+    assert response.status_code == 503
+    assert client.get("/approvals").json()[0]["status"] == "pending"
+
+
+def test_run_response_lists_accounts(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run response carries the per-account outcome.
+
+    Args:
+        store: The store fixture.
+        monkeypatch: Pytest fixture used to stub the pipeline.
+
+    Returns:
+        None.
+    """
+
+    def fake_run_pipeline(**keyword_arguments: Any) -> RunSummary:
+        """Return a summary naming a failing account.
+
+        Args:
+            **keyword_arguments: The arguments of `run_pipeline`.
+
+        Returns:
+            The summary.
+        """
+        return RunSummary(
+            run_id="r1", status="partial", accounts={"work": "ok", "home": "AuthRequired: expired"}
+        )
+
+    monkeypatch.setattr("pigeon.api.run_pipeline", fake_run_pipeline)
+    client: TestClient = TestClient(create_app(make_deps(store)))
+    body: dict[str, Any] = client.post("/runs", json={"dry_run": True}).json()
+    assert body["accounts"] == {"work": "ok", "home": "AuthRequired: expired"}
