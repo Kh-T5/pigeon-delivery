@@ -16,28 +16,47 @@ from pigeon.store import Approval, Store
 from pigeon.swarm.schema import MailItem
 
 if TYPE_CHECKING:
+    from pigeon.agents.provision import PigeonIds
     from pigeon.providers.gmail import GmailProvider
+    from pigeon.swarm.run import SwarmRunner
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pigeon", description="Gmail triage with a Claude swarm")
-    sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("auth", help="authorize Gmail access")
-    sub.add_parser("provision", help="create the Managed Agents environment, skills and agents")
-    run = sub.add_parser("run", help="triage the inbox")
-    run.add_argument("--dry-run", action="store_true", help="decide but take no Gmail actions")
-    run.add_argument("--fixture", type=Path, help="JSON list of mails; implies --dry-run, no Gmail")
-    appr = sub.add_parser("approve", help="list or resolve pending approvals")
-    appr.add_argument("id", nargs="?", type=int)
-    appr.add_argument("--list", action="store_true", dest="list_")
-    grp = appr.add_mutually_exclusive_group()
-    grp.add_argument("--yes", action="store_true")
-    grp.add_argument("--no", action="store_true")
-    serve = sub.add_parser("serve", help="start the API server")
-    serve.add_argument("--port", type=int, default=8000)
-    return p
+    """Build the command line parser with every subcommand.
+
+    Returns:
+        The configured argument parser.
+    """
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(
+        prog="pigeon", description="Gmail triage with a Claude swarm"
+    )
+    subparsers: Any = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("auth", help="authorize Gmail access")
+    subparsers.add_parser(
+        "provision", help="create the Managed Agents environment, skills and agents"
+    )
+    run_parser: argparse.ArgumentParser = subparsers.add_parser("run", help="triage the inbox")
+    run_parser.add_argument(
+        "--dry-run", action="store_true", help="decide but take no Gmail actions"
+    )
+    run_parser.add_argument(
+        "--fixture", type=Path, help="JSON list of mails; implies --dry-run, no Gmail"
+    )
+    approve_parser: argparse.ArgumentParser = subparsers.add_parser(
+        "approve", help="list or resolve pending approvals"
+    )
+    approve_parser.add_argument("id", nargs="?", type=int)
+    approve_parser.add_argument("--list", action="store_true", dest="list_")
+    decision_group: Any = approve_parser.add_mutually_exclusive_group()
+    decision_group.add_argument("--yes", action="store_true")
+    decision_group.add_argument("--no", action="store_true")
+    serve_parser: argparse.ArgumentParser = subparsers.add_parser(
+        "serve", help="start the API server"
+    )
+    serve_parser.add_argument("--port", type=int, default=8000)
+    return parser
 
 
 def _interim_provider(settings: Settings, store: Store) -> GmailProvider:
@@ -72,16 +91,27 @@ def _interim_provider(settings: Settings, store: Store) -> GmailProvider:
     return GmailProvider(account, service, store, httpx.Client(), settings.body_limit)
 
 
-def _swarm(settings: Settings):
+def _swarm(settings: Settings) -> SwarmRunner:
+    """Build the swarm runner from the provisioned agent ids.
+
+    Args:
+        settings: Runtime settings.
+
+    Returns:
+        The swarm runner.
+
+    Raises:
+        SystemExit: With a message when no agents are provisioned.
+    """
     import anthropic
 
     from pigeon.agents.provision import PigeonIds
     from pigeon.swarm.run import SwarmRunner
 
-    ids = PigeonIds.load(settings.ids_path)
-    if ids is None:
+    agent_ids: PigeonIds | None = PigeonIds.load(settings.ids_path)
+    if agent_ids is None:
         sys.exit("No provisioned agents found: run `pigeon provision` first.")
-    return SwarmRunner(anthropic.Anthropic(), ids, settings.session_budget_cents)
+    return SwarmRunner(anthropic.Anthropic(), agent_ids, settings.session_budget_cents)
 
 
 def _print_summary(summary: RunSummary) -> None:
@@ -124,11 +154,11 @@ def _configure_progress_logging() -> None:
     Returns:
         None.
     """
-    logger = logging.getLogger("pigeon")
+    logger: logging.Logger = logging.getLogger("pigeon")
     logger.setLevel(logging.INFO)
     if logger.handlers:
         return
-    handler = logging.StreamHandler(sys.stderr)
+    handler: logging.Handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
     logger.addHandler(handler)
 
@@ -268,18 +298,42 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = _parser()
-    args = parser.parse_args(argv)
-    settings = Settings.from_env()
+    """Parse the command line and run the chosen command.
+
+    Args:
+        argv: Arguments without the program name; `sys.argv` when None.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With the message of an `AuthRequired` error, or the exit code of the
+            command.
+    """
+    parser: argparse.ArgumentParser = _parser()
+    args: argparse.Namespace = parser.parse_args(argv)
+    settings: Settings = Settings.from_env()
     from pigeon.gmail.auth import AuthRequired
 
     try:
         _dispatch(args, settings, parser)
-    except AuthRequired as e:
-        sys.exit(str(e))
+    except AuthRequired as error:
+        sys.exit(str(error))
 
 
-def _dispatch(args, settings: Settings, parser: argparse.ArgumentParser) -> None:
+def _dispatch(
+    args: argparse.Namespace, settings: Settings, parser: argparse.ArgumentParser
+) -> None:
+    """Run the subcommand named in the parsed arguments.
+
+    Args:
+        args: Parsed arguments.
+        settings: Runtime settings.
+        parser: The argument parser, used to report a usage error.
+
+    Returns:
+        None.
+    """
     match args.command:
         case "auth":
             from pigeon.gmail.auth import get_service
@@ -291,9 +345,10 @@ def _dispatch(args, settings: Settings, parser: argparse.ArgumentParser) -> None
 
             from pigeon.agents.provision import provision
 
-            ids = provision(anthropic.Anthropic(), settings, SKILLS_DIR)
+            agent_ids: PigeonIds = provision(anthropic.Anthropic(), settings, SKILLS_DIR)
             print(
-                f"Provisioned; ids saved to {settings.ids_path} (coordinator {ids.coordinator_id})"
+                f"Provisioned; ids saved to {settings.ids_path} "
+                f"(coordinator {agent_ids.coordinator_id})"
             )
         case "run":
             _cmd_run(args, settings)
