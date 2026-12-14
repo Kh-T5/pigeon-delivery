@@ -47,7 +47,7 @@ Local Python applies every action. The agents see mail content only and never ca
   Any other case goes to the approval queue. After an unsubscribe, the mail gets the label `Pigeon/Unsubscribed` and is archived.
 - **Deletes need approval.** Deletes are only proposed. They run only after you approve them.
 - **Drafts are never sent.** Reply Assistant saves replies as Gmail drafts. You send them yourself.
-- **The token stays local.** The Gmail OAuth token lives on your machine. The agents never receive it.
+- **Credentials stay local.** Gmail OAuth tokens live in `tokens/` and IMAP passwords in the macOS Keychain, both on your machine. The agents never receive them.
 
 ## Repository layout
 
@@ -55,7 +55,9 @@ Local Python applies every action. The agents see mail content only and never ca
   - `config.py`: settings from `.env`.
   - `store.py`: SQLite store.
   - `policy.py`: unsubscribe gate.
-  - `gmail/`: auth, fetch, and actions.
+  - `accounts/`: account registry (`accounts.json`, no secrets) and IMAP passwords in the Keychain.
+  - `providers/`: one mail provider per account, Gmail or IMAP/SMTP.
+  - `gmail/`: auth, fetch, and actions for Gmail.
   - `agents/`: agent definitions and provisioning.
   - `swarm/`: schema and batch runner.
 - `skills/`: editable agent skills (`priority-rules`, `triage-taxonomy`).
@@ -99,7 +101,22 @@ export ANTHROPIC_API_KEY=...
 2. Enable the Gmail API for the project.
 3. Download the client file and save it as `credentials.json` in the repo root.
 
-Pigeon requests two scopes: `gmail.modify` and `gmail.compose`.
+Pigeon requests two scopes: `gmail.modify` and `gmail.compose`. All Gmail accounts share this one client file. Each account gets its own token in `tokens/<account_id>.json`.
+
+### Accounts
+
+Pigeon can watch several accounts in one run. Each account is added once:
+
+```sh
+pigeon accounts add gmail work                  # Gmail: opens the OAuth sign-in
+pigeon accounts add imap icloud --address you@icloud.com \
+    --imap-host imap.mail.me.com --smtp-host smtp.mail.me.com
+                                                # IMAP/SMTP: asks for an app-specific password
+```
+
+The registry is `accounts.json` (no secrets, mode 0600). IMAP passwords go to the macOS Keychain under the service `pigeon`. Use `pigeon accounts list` to see the accounts, `pigeon accounts auth <id>` to sign in again, and `pigeon accounts remove <id>` to unregister an account and delete its credentials.
+
+Only the unsubscribe mailto is sent over SMTP for IMAP accounts. Drafts are saved to the account's Drafts folder or Gmail drafts and are never sent.
 
 ### Configuration
 
@@ -115,19 +132,21 @@ Variables and their defaults:
 |---|---|---|
 | `PIGEON_DB_PATH` | `pigeon.db` | SQLite database |
 | `PIGEON_IDS_PATH` | `.pigeon_ids.json` | Agent, environment, and skill IDs |
-| `PIGEON_TOKEN_PATH` | `token.json` | Gmail OAuth token |
-| `PIGEON_CREDENTIALS_PATH` | `credentials.json` | Google OAuth client file |
+| `PIGEON_ACCOUNTS_PATH` | `accounts.json` | Account registry (no secrets) |
+| `PIGEON_TOKENS_DIR` | `tokens/` | Directory of per-account Gmail OAuth tokens |
+| `PIGEON_CREDENTIALS_PATH` | `credentials.json` | Google OAuth client file, shared by all Gmail accounts |
 | `PIGEON_LOOKBACK_HOURS` | `24` | Inbox window for normal runs |
 | `PIGEON_BACKFILL_MAX` | `200` | Maximum mails on the first run |
 | `PIGEON_BATCH_SIZE` | `40` | Mails per Coordinator session |
 | `PIGEON_BODY_LIMIT` | `2000` | Maximum mail body characters sent to agents |
 | `PIGEON_AD_THRESHOLD` | `0.9` | Ad probability required by the unsubscribe gate |
 | `PIGEON_SESSION_BUDGET_CENTS` | `300` | Spending cap per swarm session ($3) |
-| `PIGEON_USER_EMAIL` | empty | Your address; read from Gmail when empty |
 | `PIGEON_DRY_RUN_DIR` | `dry_runs` | Directory of per-run dry-run database snapshots |
 | `PIGEON_DRY_RUN_KEEP` | `20` | Newest dry-run snapshots kept; older ones are deleted |
 
-Never commit `.env`, `token.json`, `credentials.json`, `.pigeon_ids.json`, `pigeon.db`, or `dry_runs/`. They are already in `.gitignore`.
+Never commit `.env`, `accounts.json`, `tokens/`, `credentials.json`, `.pigeon_ids.json`, `pigeon.db`, or `dry_runs/`. They are already in `.gitignore`.
+
+A database from before multi-account support is reset on first use. It is renamed `pigeon.db.v1-<UTC stamp>.bak` and a fresh one is created, so the first run after upgrading backfills 30 days again.
 
 ### Tests
 
@@ -138,7 +157,11 @@ uv run pytest
 ## Usage
 
 ```sh
-pigeon auth                          # Gmail OAuth sign-in
+pigeon accounts add gmail work       # register a Gmail account (OAuth sign-in)
+pigeon accounts add imap ID ...      # register an IMAP/SMTP account (see Accounts)
+pigeon accounts list                 # list the registered accounts
+pigeon accounts auth ID              # sign in to an account again
+pigeon accounts remove ID            # unregister an account and delete its credentials
 pigeon provision                     # create agents, environment, and skills; IDs go to .pigeon_ids.json
 pigeon run --dry-run                 # review decisions without touching Gmail or the real store; prints the dry-run store path
 pigeon run                           # full run

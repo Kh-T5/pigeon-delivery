@@ -31,6 +31,7 @@ Owned by the UI engineer. Before you make a non-trivial change here, check with 
 
 - The app calls `POST /mails/{id}/send` and `POST /chat`. **The backend has neither route.** A 404 from `/send` is rewritten to "not available yet" by matching the error string.
 - The backend offers `POST /approvals/batch`. The app ignores it and sends N concurrent single POSTs.
+- Multi-account: mail ids are now `<account_id>:<native_id>`, and `MailOut`, `Approval` and `ActionRecord` carry `account_id`. The app does not yet send `account_id` (in `POST /mails/{id}/draft`) or use the repeatable `?account=` filter on `/digest/today`, `/mails`, `/approvals` and `/actions`. It does not call `GET /accounts` either. Until it does, the app shows every account's mail mixed together and drafts go to the mail's own account.
 
 ## Conventions
 
