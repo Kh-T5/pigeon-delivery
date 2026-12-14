@@ -22,3 +22,18 @@ adrs:
       - pigeon/swarm/run.py
       - pigeon/pipeline.py
       - pigeon/cli.py
+  - id: "0003"
+    file: 0003-multi-account-mail-providers.md
+    title: Triage several mail accounts through a provider abstraction
+    status: accepted
+    date: 2026-12-14
+    amended: []
+    topics: [accounts, providers, imap, gmail, smtp, keychain, secrets, store, schema, migration, unsubscribe, quota, api]
+    paths:
+      - pigeon/accounts/**
+      - pigeon/providers/**
+      - pigeon/store.py
+      - pigeon/pipeline.py
+      - pigeon/api.py
+      - pigeon/cli.py
+      - pigeon/swarm/schema.py

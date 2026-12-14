@@ -7,71 +7,18 @@ import re
 import threading
 import time
 from datetime import UTC, datetime
-from email.utils import getaddresses, parseaddr, parsedate_to_datetime
-from html.parser import HTMLParser
-from typing import Any, ClassVar
+from email.utils import getaddresses, parsedate_to_datetime
+from typing import Any
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
 
+from pigeon.providers.message import html_to_text, normalize_address, parse_list_unsubscribe
 from pigeon.store import Store
-from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo
+from pigeon.swarm.schema import MailItem, Signals, UnsubscribeInfo, make_mail_id
 
 _SAFE_ADDR = re.compile(r'^[^\s<>"()]+@[^\s<>"()]+$')
 GMAIL_REQUEST_RETRIES: int = 6
-
-
-def normalize_addr(value: str) -> tuple[str, str]:
-    name, addr = parseaddr(value or "")
-    return name, addr.lower()
-
-
-def parse_list_unsubscribe(header: str | None, post_header: str | None) -> UnsubscribeInfo | None:
-    if not header:
-        return None
-    https_url = mailto = None
-    for entry in re.findall(r"<([^<>]*)>", header):
-        entry = entry.strip()
-        low = entry.lower()
-        if low.startswith("https://") and https_url is None:
-            https_url = entry
-        elif low.startswith("mailto:") and mailto is None:
-            mailto = entry
-    if not https_url and not mailto:
-        return None
-    one_click = bool(https_url) and "list-unsubscribe=one-click" in (post_header or "").lower()
-    return UnsubscribeInfo(https_url=https_url, mailto=mailto, one_click=one_click)
-
-
-class _TextExtractor(HTMLParser):
-    _SKIP: ClassVar[set[str]] = {"script", "style"}
-    _BREAK: ClassVar[set[str]] = {"p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in self._SKIP:
-            self._skip_depth += 1
-        elif tag in self._BREAK:
-            self.parts.append(" ")
-
-    def handle_endtag(self, tag):
-        if tag in self._SKIP and self._skip_depth:
-            self._skip_depth -= 1
-
-    def handle_data(self, data):
-        if not self._skip_depth:
-            self.parts.append(data)
-
-
-def html_to_text(html: str) -> str:
-    p = _TextExtractor()
-    p.feed(html)
-    p.close()
-    return re.sub(r"\s+", " ", "".join(p.parts)).strip()
 
 
 def _headers(part: dict) -> dict[str, str]:
@@ -125,31 +72,46 @@ def _parse_date(h: dict[str, str], raw: dict) -> datetime:
         return datetime.fromtimestamp(int(raw.get("internalDate", 0)) / 1000, tz=UTC)
 
 
-def parse_message(raw: dict, user_email: str, body_limit: int) -> MailItem:
-    payload = raw.get("payload", {})
-    h = _headers(payload)
-    name, addr = normalize_addr(h.get("from", ""))
-    to = _addr_list(h.get("to"))
-    unsub = parse_list_unsubscribe(h.get("list-unsubscribe"), h.get("list-unsubscribe-post"))
+def parse_message(raw: dict, account_id: str, user_email: str, body_limit: int) -> MailItem:
+    """Convert a raw Gmail message into an account-scoped mail item.
+
+    Args:
+        raw: Gmail API message resource in `full` format.
+        account_id: Id of the account that owns the message.
+        user_email: Address of the mailbox owner, compared case-insensitively.
+        body_limit: Maximum number of body characters kept.
+
+    Returns:
+        The parsed mail item.
+    """
+    payload: dict[str, Any] = raw.get("payload", {})
+    headers: dict[str, str] = _headers(payload)
+    name, address = normalize_address(headers.get("from", ""))
+    to: list[str] = _addr_list(headers.get("to"))
+    unsubscribe_info: UnsubscribeInfo | None = parse_list_unsubscribe(
+        headers.get("list-unsubscribe"), headers.get("list-unsubscribe-post")
+    )
     return MailItem(
-        id=raw["id"],
+        id=make_mail_id(account_id, raw["id"]),
+        account_id=account_id,
+        native_id=raw["id"],
         thread_id=raw.get("threadId", raw["id"]),
         from_name=name,
-        from_addr=addr,
+        from_addr=address,
         to=to,
-        cc=_addr_list(h.get("cc")),
-        subject=h.get("subject", ""),
-        date=_parse_date(h, raw),
+        cc=_addr_list(headers.get("cc")),
+        subject=headers.get("subject", ""),
+        date=_parse_date(headers, raw),
         snippet=raw.get("snippet", ""),
         body=_extract_body(payload)[:body_limit],
         labels=list(raw.get("labelIds", [])),
-        message_id_header=h.get("message-id"),
-        list_unsubscribe=unsub,
+        message_id_header=headers.get("message-id"),
+        list_unsubscribe=unsubscribe_info,
         signals=Signals(
             user_in_to=user_email.lower() in to,
             thread_started_by_user=False,
-            has_list_unsubscribe=unsub is not None,
-            one_click=bool(unsub and unsub.one_click),
+            has_list_unsubscribe=unsubscribe_info is not None,
+            one_click=bool(unsubscribe_info and unsubscribe_info.one_click),
         ),
     )
 
@@ -162,13 +124,20 @@ class GmailFetcher:
     """
 
     def __init__(
-        self, service: Any, store: Store, user_email: str, body_limit: int, lock: Any = None
+        self,
+        service: Any,
+        store: Store,
+        account_id: str,
+        user_email: str,
+        body_limit: int,
+        lock: Any = None,
     ) -> None:
         """Store the Gmail service and the settings used to fetch mail.
 
         Args:
             service: Authorized Gmail API service object.
             store: Store that holds the persistent sent cache.
+            account_id: Id of the account whose mail is fetched.
             user_email: Address of the mailbox owner, compared case-insensitively.
             body_limit: Maximum number of body characters kept per mail.
             lock: Lock shared with the other Gmail client on the same service. A new
@@ -176,6 +145,7 @@ class GmailFetcher:
         """
         self.service = service
         self.store = store
+        self.account_id = account_id
         self.user_email = user_email.lower()
         self.body_limit = body_limit
         self._lock: Any = lock if lock is not None else threading.RLock()
@@ -260,7 +230,7 @@ class GmailFetcher:
         Returns:
             True when the first message of the thread is From the user.
         """
-        thread = self._execute(
+        thread: dict[str, Any] = self._execute(
             self.service.users()
             .threads()
             .get(
@@ -270,11 +240,11 @@ class GmailFetcher:
                 metadataHeaders=["From"],
             )
         )
-        messages = thread.get("messages", [])
+        messages: list[dict[str, Any]] = thread.get("messages", [])
         if not messages:
             return False
-        first = _headers(messages[0].get("payload", {}))
-        return normalize_addr(first.get("from", ""))[1] == self.user_email
+        first: dict[str, str] = _headers(messages[0].get("payload", {}))
+        return normalize_address(first.get("from", ""))[1] == self.user_email
 
     def fetch_recent(
         self, lookback_hours: int, max_results: int, now: float | None = None
@@ -289,14 +259,18 @@ class GmailFetcher:
             now: Epoch seconds marking the window end. Defaults to the current time.
 
         Returns:
-            Parsed mails with their history signals filled in.
+            Parsed mails with their thread signal filled in. `user_has_sent_to_sender`
+            stays False: the pipeline fills it across accounts through `has_sent_to`.
+
+        Raises:
+            HttpError: When Gmail answers a failed request other than a missing message.
         """
         now = time.time() if now is None else now
-        query = f"in:inbox after:{int(now) - lookback_hours * 3600}"
+        query: str = f"in:inbox after:{int(now) - lookback_hours * 3600}"
         message_ids: list[str] = []
-        page_token = None
+        page_token: None = None
         while len(message_ids) < max_results:
-            response = self._execute(
+            response: dict[str, Any] = self._execute(
                 self.service.users()
                 .messages()
                 .list(
@@ -313,12 +287,14 @@ class GmailFetcher:
         items: list[MailItem] = []
         for message_id in message_ids[:max_results]:
             try:
-                raw = self._execute(
+                raw: dict[str, Any] = self._execute(
                     self.service.users().messages().get(userId="me", id=message_id, format="full")
                 )
-                item = parse_message(raw, self.user_email, self.body_limit)
-                if item.id == item.thread_id:
-                    started_by_user = item.from_addr == self.user_email
+                item: MailItem = parse_message(
+                    raw, self.account_id, self.user_email, self.body_limit
+                )
+                if item.native_id == item.thread_id:
+                    started_by_user: bool = item.from_addr == self.user_email
                 else:
                     started_by_user = self._thread_started_by_user(item.thread_id)
                 item.signals.thread_started_by_user = started_by_user
@@ -326,6 +302,5 @@ class GmailFetcher:
                 if error.status_code != 404:
                     raise
                 continue
-            item.signals.user_has_sent_to_sender = self.has_sent_to(item.from_addr)
             items.append(item)
         return items

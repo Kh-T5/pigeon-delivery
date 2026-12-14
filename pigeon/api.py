@@ -7,47 +7,114 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Annotated, Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from pigeon.accounts.errors import AuthRequired
+from pigeon.accounts.model import Account
+from pigeon.accounts.registry import AccountRegistry, AccountRegistryError
 from pigeon.config import Settings
 from pigeon.pipeline import (
+    FetchResult,
     RunInProgress,
     RunSummary,
     fetch_for_run,
     resolve_approval,
     run_pipeline,
 )
+from pigeon.providers.base import MailProvider, ProviderSet
+from pigeon.providers.factory import build_provider, build_providers, close_providers
 from pigeon.reply import save_draft
-from pigeon.store import ActionRecord, Approval, Store
-from pigeon.swarm.schema import Category, Decision, MailItem, Signals, UnsubscribeInfo
+from pigeon.store import ActionRecord, Approval, RunRecord, Store
+from pigeon.swarm.schema import (
+    Category,
+    Decision,
+    MailItem,
+    Signals,
+    UnsubscribeInfo,
+)
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class Deps:
-    """Everything the endpoints need. `actions`, `swarm` and `reply` are zero-argument
-    providers called only by the endpoints that use them, so the API starts (and read-only
-    endpoints work) without Gmail or Anthropic being set up. A provider may raise
-    HTTPException (e.g. 503). Tests inject fakes (and a fixed `now`)."""
+    """Everything the endpoints need.
+
+    The callables are called only by the endpoints that use them, so the API starts (and
+    read-only endpoints work) without any mailbox or Anthropic being set up. A callable may
+    raise HTTPException (for example 503). Tests inject fakes and a fixed `now`.
+
+    Attributes:
+        store: Persistence layer.
+        settings: Runtime settings.
+        accounts: Returns the registered accounts.
+        providers: Returns the available providers and the reasons for the unavailable ones.
+        provider_for: Returns the provider of an account id. Raises HTTPException 404 for an
+            unknown account and 503 when the account has no authorization.
+        swarm: Returns the batch runner.
+        reply: Returns the reply assistant.
+        fetch: Fetches the mails of all accounts for one run from the providers the run built
+            and the reasons for the accounts that could not be built.
+        now: Returns the current time.
+    """
 
     store: Store
     settings: Settings
-    actions: Callable[[], Any]
+    accounts: Callable[[], list[Account]]
+    providers: Callable[[], tuple[ProviderSet, dict[str, str]]]
+    provider_for: Callable[[str], MailProvider]
     swarm: Callable[[], Any]
     reply: Callable[[], Any]
-    fetch_mails: Callable[[], list[MailItem]]
+    fetch: Callable[[ProviderSet, dict[str, str]], FetchResult]
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
-class MailOut(BaseModel):
+class AccountOut(BaseModel):
+    """A registered account as the API shows it, without connection settings.
+
+    Attributes:
+        id: Account identifier.
+        provider: Provider kind, `gmail` or `imap`.
+        address: Mailbox address.
+        display_name: Human-readable name, possibly empty.
+    """
+
     id: str
+    provider: str
+    address: str
+    display_name: str
+
+
+class MailOut(BaseModel):
+    """A mail without its body, plus its decision.
+
+    Attributes:
+        id: Account-scoped mail id, `<account_id>:<native_id>`.
+        account_id: Id of the owning account.
+        thread_id: Provider thread id.
+        from_name: Sender display name.
+        from_addr: Sender address.
+        to: Recipients.
+        cc: Copy recipients.
+        subject: Subject line.
+        date: Date of the mail.
+        snippet: Short preview.
+        labels: Provider labels.
+        message_id_header: The Message-ID header, when present.
+        list_unsubscribe: Parsed List-Unsubscribe data, when present.
+        signals: Facts computed from the mailbox.
+        decision: The swarm decision, or None when undecided.
+    """
+
+    id: str
+    account_id: str
     thread_id: str
     from_name: str
     from_addr: str
@@ -64,10 +131,25 @@ class MailOut(BaseModel):
 
 
 class MailDetailOut(MailOut):
+    """A mail with its body.
+
+    Attributes:
+        body: Full text of the mail.
+    """
+
     body: str
 
 
 class DigestOut(BaseModel):
+    """The digest of the latest finished run.
+
+    Attributes:
+        run_id: Identifier of the run.
+        finished_at: When the run finished, or None.
+        digest: Digest text of the run.
+        flagged: Today's flagged mails.
+    """
+
     run_id: str
     finished_at: datetime | None
     digest: str
@@ -75,15 +157,37 @@ class DigestOut(BaseModel):
 
 
 class ApprovalIn(BaseModel):
+    """Request to resolve one approval.
+
+    Attributes:
+        approve: True to approve, False to reject.
+    """
+
     approve: bool
 
 
 class BatchIn(BaseModel):
+    """Request to resolve several approvals with one decision.
+
+    Attributes:
+        ids: Approval identifiers.
+        approve: True to approve all, False to reject all.
+    """
+
     ids: list[int]
     approve: bool
 
 
 class BatchItemOut(BaseModel):
+    """Outcome of one approval in a batch.
+
+    Attributes:
+        id: Approval identifier.
+        ok: Whether the approval was resolved.
+        approval: The approval in its final state, when resolved.
+        error: The failure reason, when not resolved.
+    """
+
     id: int
     ok: bool
     approval: Approval | None = None
@@ -91,246 +195,585 @@ class BatchItemOut(BaseModel):
 
 
 class RunIn(BaseModel):
+    """Request to run the pipeline.
+
+    Attributes:
+        dry_run: True to run without side effects on the mailbox.
+    """
+
     dry_run: bool
 
 
 class ChatIn(BaseModel):
+    """Request to chat about a mail.
+
+    Attributes:
+        message: The user message.
+    """
+
     message: str
 
 
 class DraftIn(BaseModel):
+    """Request to save a reply draft.
+
+    Attributes:
+        body: The reply text.
+        account_id: Account that receives the draft, defaulting to the mail's own account.
+    """
+
     body: str
+    account_id: str | None = None
 
 
 class DraftOut(BaseModel):
+    """Result of saving a draft.
+
+    Attributes:
+        draft_id: Provider draft id.
+        account_id: Account the draft was saved in.
+    """
+
     draft_id: str
+    account_id: str
 
 
 def _mail_out(mail: MailItem, decision: Decision | None) -> MailOut:
-    return MailOut(**mail.model_dump(exclude={"body"}), decision=decision)
+    """Convert a mail and its decision to the API shape.
+
+    Args:
+        mail: The mail.
+        decision: Its decision, or None.
+
+    Returns:
+        The mail without body and native id.
+    """
+    return MailOut(**mail.model_dump(exclude={"body", "native_id"}), decision=decision)
 
 
-def create_app(deps: Deps) -> FastAPI:
-    app = FastAPI(title="Pigeon")
-    # Local only: reject other Host headers (blocks DNS-rebinding pages from reaching the API).
+def create_app(dependencies: Deps) -> FastAPI:
+    """Build the FastAPI application over a set of dependencies.
+
+    The API only accepts local Host headers, which blocks DNS-rebinding pages from reaching
+    it. The `/approvals/batch` route is declared before `/approvals/{approval_id}` so that
+    "batch" is not parsed as an id.
+
+    Args:
+        dependencies: The dependencies the endpoints use.
+
+    Returns:
+        The configured application.
+    """
+    app: FastAPI = FastAPI(title="Pigeon")
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
     )
-    store = deps.store
-    run_lock = threading.Lock()
+    store: Store = dependencies.store
+    run_lock: threading.Lock = threading.Lock()
 
     def need_mail(mail_id: str) -> MailItem:
-        mail = store.get_mail(mail_id)
+        """Load a mail or answer 404.
+
+        Args:
+            mail_id: Account-scoped mail id.
+
+        Returns:
+            The mail.
+
+        Raises:
+            HTTPException: 404 when the mail is unknown.
+        """
+        mail: MailItem | None = store.get_mail(mail_id)
         if mail is None:
             raise HTTPException(404, f"mail {mail_id} not found")
         return mail
 
+    def approval_provider_for(account_id: str) -> MailProvider:
+        """Return the provider of an account for an approval, where 404 means an unknown approval.
+
+        Args:
+            account_id: Account the mail of the approval belongs to.
+
+        Returns:
+            The provider.
+
+        Raises:
+            HTTPException: 503 naming the account when it is not registered or not authorized.
+        """
+        try:
+            return dependencies.provider_for(account_id)
+        except HTTPException as error:
+            if error.status_code == 404:
+                raise HTTPException(
+                    503, f"account {account_id} is not registered or was removed"
+                ) from error
+            raise
+
     def resolve(approval_id: int, approve: bool) -> Approval:
-        """Resolve one approval. Raises KeyError (unknown) or ValueError (not pending)."""
-        approval = store.get_approval(approval_id)
+        """Resolve one approval. A rejection needs no mailbox access.
+
+        Args:
+            approval_id: Identifier of the approval.
+            approve: True to approve, False to reject.
+
+        Returns:
+            The approval in its final state.
+
+        Raises:
+            KeyError: If the approval is unknown.
+            ValueError: If the approval is not pending.
+            HTTPException: When approving and the account of the mail is unavailable.
+        """
+        approval: Approval | None = store.get_approval(approval_id)
         if approval is None:
             raise KeyError(f"approval {approval_id} not found")
         if approval.status != "pending":
             raise ValueError(f"approval {approval_id} is already {approval.status}")
-        # A rejection touches no Gmail state, so it must work without Gmail credentials.
-        actions = deps.actions() if approve else None
-        return resolve_approval(store, actions, approval_id, approve)
+        built: list[MailProvider] = []
+
+        def tracked_provider_for(account_id: str) -> MailProvider:
+            """Build the provider of an account and remember it so it is closed afterwards.
+
+            Args:
+                account_id: Account the mail of the approval belongs to.
+
+            Returns:
+                The provider.
+            """
+            provider: MailProvider = approval_provider_for(account_id)
+            built.append(provider)
+            return provider
+
+        try:
+            return resolve_approval(store, tracked_provider_for, approval_id, approve)
+        finally:
+            close_providers(built)
+
+    @app.get("/accounts", response_model=list[AccountOut])
+    def get_accounts() -> list[AccountOut]:
+        """List the registered accounts in registry order, without connection settings.
+
+        Returns:
+            The accounts.
+        """
+        return [
+            AccountOut(
+                id=account.id,
+                provider=account.provider,
+                address=account.address,
+                display_name=account.display_name,
+            )
+            for account in dependencies.accounts()
+        ]
 
     @app.get("/digest/today", response_model=DigestOut)
-    def digest_today():
-        run = store.latest_finished_run()
+    def digest_today(account: Annotated[list[str] | None, Query()] = None) -> DigestOut:
+        """Return the digest of the latest finished run with today's flagged mails.
+
+        Args:
+            account: Repeatable account ids; filters the flagged mails, not the digest text.
+
+        Returns:
+            The digest.
+
+        Raises:
+            HTTPException: 404 when no run has finished yet.
+        """
+        run: RunRecord | None = store.latest_finished_run()
         if run is None:
             raise HTTPException(404, "no run yet")
-        since = deps.now() - timedelta(hours=max(deps.settings.lookback_hours, 24))
-        flagged = [_mail_out(m, d) for m, d in store.list_mails(flagged=True, since=since)]
+        since: datetime = dependencies.now() - timedelta(hours=max(dependencies.settings.lookback_hours, 24))
+        flagged: list[MailOut] = [
+            _mail_out(mail, decision)
+            for mail, decision in store.list_mails(flagged=True, since=since, account_ids=account)
+        ]
         return DigestOut(
             run_id=run.id, finished_at=run.finished_at, digest=run.digest, flagged=flagged
         )
 
     @app.get("/mails", response_model=list[MailOut])
-    def list_mails(flagged: bool | None = None, category: Category | None = None):
-        return [_mail_out(m, d) for m, d in store.list_mails(flagged=flagged, category=category)]
+    def list_mails(
+        flagged: bool | None = None,
+        category: Category | None = None,
+        account: Annotated[list[str] | None, Query()] = None,
+    ) -> list[MailOut]:
+        """List mails, optionally filtered.
+
+        Args:
+            flagged: Keep only flagged (or only unflagged) mails.
+            category: Keep only mails of this category.
+            account: Repeatable account ids; an unknown id matches nothing.
+
+        Returns:
+            The matching mails with their decisions.
+        """
+        return [
+            _mail_out(mail, decision)
+            for mail, decision in store.list_mails(
+                flagged=flagged, category=category, account_ids=account
+            )
+        ]
 
     @app.get("/mails/{mail_id}", response_model=MailDetailOut)
-    def get_mail(mail_id: str):
-        mail = need_mail(mail_id)
-        return MailDetailOut(**mail.model_dump(), decision=store.get_decision(mail_id))
+    def get_mail(mail_id: str) -> MailDetailOut:
+        """Return one mail with its body and decision.
+
+        Args:
+            mail_id: Account-scoped mail id.
+
+        Returns:
+            The mail detail.
+        """
+        mail: MailItem = need_mail(mail_id)
+        return MailDetailOut(
+            **mail.model_dump(exclude={"native_id"}), decision=store.get_decision(mail_id)
+        )
 
     @app.get("/approvals", response_model=list[Approval])
-    def list_approvals():
-        return store.list_approvals()
+    def list_approvals(account: Annotated[list[str] | None, Query()] = None) -> list[Approval]:
+        """List the pending approvals.
 
-    # Declared before /approvals/{id} so "batch" is not parsed as an id.
+        Args:
+            account: Repeatable account ids; an unknown id matches nothing.
+
+        Returns:
+            The approvals.
+        """
+        return store.list_approvals(account_ids=account)
+
     @app.post("/approvals/batch", response_model=list[BatchItemOut])
-    def batch_approvals(body: BatchIn):
+    def batch_approvals(body: BatchIn) -> list[BatchItemOut]:
+        """Resolve several approvals, reporting the outcome of each.
+
+        Args:
+            body: The approval ids and the decision to apply to all.
+
+        Returns:
+            One result per id, in order.
+        """
         results: list[BatchItemOut] = []
         for approval_id in body.ids:
             try:
-                approval = resolve(approval_id, body.approve)
+                approval: Approval = resolve(approval_id, body.approve)
                 results.append(BatchItemOut(id=approval_id, ok=True, approval=approval))
             except KeyError:
                 results.append(BatchItemOut(id=approval_id, ok=False, error="not found"))
             except ValueError:
                 results.append(BatchItemOut(id=approval_id, ok=False, error="not pending"))
-            except HTTPException as e:
-                results.append(BatchItemOut(id=approval_id, ok=False, error=str(e.detail)))
-            except Exception as e:
-                log.exception("approval %s failed", approval_id)
-                results.append(BatchItemOut(id=approval_id, ok=False, error=str(e)))
+            except HTTPException as error:
+                results.append(BatchItemOut(id=approval_id, ok=False, error=str(error.detail)))
+            except Exception as error:
+                logger.exception("approval %s failed", approval_id)
+                results.append(BatchItemOut(id=approval_id, ok=False, error=str(error)))
         return results
 
     @app.post("/approvals/{approval_id}", response_model=Approval)
-    def post_approval(approval_id: int, body: ApprovalIn):
+    def post_approval(approval_id: int, body: ApprovalIn) -> Approval:
+        """Resolve one approval.
+
+        Args:
+            approval_id: Identifier of the approval.
+            body: The decision.
+
+        Returns:
+            The approval in its final state.
+
+        Raises:
+            HTTPException: 404 when unknown, 409 when not pending, or the error of an
+                unavailable account.
+        """
         try:
             return resolve(approval_id, body.approve)
-        except KeyError as e:
-            raise HTTPException(404, str(e.args[0])) from e
-        except ValueError as e:
-            raise HTTPException(409, str(e.args[0])) from e
+        except KeyError as error:
+            raise HTTPException(404, str(error.args[0])) from error
+        except ValueError as error:
+            raise HTTPException(409, str(error.args[0])) from error
 
     @app.get("/actions", response_model=list[ActionRecord])
-    def list_actions(limit: int = Query(100, ge=1, le=1000)):
-        return store.list_actions(limit)
+    def list_actions(
+        limit: int = Query(100, ge=1, le=1000), account: Annotated[list[str] | None, Query()] = None
+    ) -> list[ActionRecord]:
+        """List the latest logged actions.
+
+        Args:
+            limit: Maximum number of records.
+            account: Repeatable account ids; an unknown id matches nothing.
+
+        Returns:
+            The records, newest first.
+        """
+        return store.list_actions(limit, account_ids=account)
 
     @app.post("/runs", response_model=RunSummary)
-    async def post_runs(body: RunIn):
-        dry_run = body.dry_run
+    async def post_runs(body: RunIn) -> RunSummary:
+        """Run the pipeline once.
+
+        The work runs in a worker thread that takes and releases the run lock itself, so the
+        lock is held exactly as long as the thread runs, even if the request is cancelled
+        while waiting. The swarm is built first so a missing provisioning fails (503) before
+        anything is fetched.
+
+        Args:
+            body: Whether to run as a dry run.
+
+        Returns:
+            The summary of the run.
+
+        Raises:
+            HTTPException: 409 when a run is in progress, 503 when a dependency is missing.
+        """
+        dry_run: bool = body.dry_run
 
         def work() -> RunSummary:
-            # The worker thread acquires and releases the lock itself, so it is held exactly
-            # as long as the thread runs, even if the request is cancelled while waiting.
+            """Run the pipeline under the run lock.
+
+            Returns:
+                The summary of the run.
+
+            Raises:
+                HTTPException: 409 when a run is in progress.
+            """
             if not run_lock.acquire(blocking=False):
                 raise HTTPException(409, "run already in progress")
             try:
-                if store.has_running_run():  # e.g. a cron `pigeon run` in another process
+                if store.has_running_run():
                     raise HTTPException(409, "run already in progress")
-                swarm = deps.swarm()  # fail fast (503) before fetching anything
-                actions = None if dry_run else deps.actions()
-                mails = deps.fetch_mails()
-                return run_pipeline(
-                    settings=deps.settings,
-                    mails=mails,
-                    swarm=swarm,
-                    store=store,
-                    actions=actions,
-                    dry_run=dry_run,
-                )
-            except RunInProgress as e:
-                raise HTTPException(409, str(e)) from e
+                swarm: Any = dependencies.swarm()
+                providers: ProviderSet
+                unavailable: dict[str, str]
+                providers, unavailable = dependencies.providers()
+                try:
+                    fetch: FetchResult = dependencies.fetch(providers, unavailable)
+                    return run_pipeline(
+                        settings=dependencies.settings,
+                        fetch=fetch,
+                        swarm=swarm,
+                        store=store,
+                        providers=None if dry_run else providers,
+                        dry_run=dry_run,
+                    )
+                finally:
+                    close_providers(list(providers.values()))
+            except RunInProgress as error:
+                raise HTTPException(409, str(error)) from error
             finally:
                 run_lock.release()
 
         return await run_in_threadpool(work)
 
     @app.post("/mails/{mail_id}/chat")
-    def chat(mail_id: str, body: ChatIn):
-        mail = need_mail(mail_id)
-        reply = deps.reply()
-        chunks = reply.chat(mail, store.get_decision(mail_id), body.message)
+    def chat(mail_id: str, body: ChatIn) -> StreamingResponse:
+        """Stream the reply assistant's answer for one mail.
+
+        Args:
+            mail_id: Account-scoped mail id.
+            body: The user message.
+
+        Returns:
+            A plain-text stream.
+        """
+        mail: MailItem = need_mail(mail_id)
+        reply: Any = dependencies.reply()
+        chunks: Any = reply.chat(mail, store.get_decision(mail_id), body.message)
         return StreamingResponse(chunks, media_type="text/plain; charset=utf-8")
 
     @app.post("/mails/{mail_id}/draft", response_model=DraftOut)
-    def draft(mail_id: str, body: DraftIn):
-        mail = need_mail(mail_id)
+    def draft(mail_id: str, body: DraftIn) -> DraftOut:
+        """Save a reply draft in a chosen account, by default the account of the mail.
+
+        Nothing is sent.
+
+        Args:
+            mail_id: Account-scoped mail id.
+            body: The reply text and the optional target account id.
+
+        Returns:
+            The provider draft id and the account that holds it.
+
+        Raises:
+            HTTPException: 404 for an unknown mail, 422 for an account not in the registry,
+                503 when the account has no authorization, 502 when the provider fails.
+        """
+        mail: MailItem = need_mail(mail_id)
+        target_account_id: str = body.account_id or mail.account_id
+        if target_account_id not in {account.id for account in dependencies.accounts()}:
+            raise HTTPException(422, f"unknown account {target_account_id}")
+        provider: MailProvider | None = None
         try:
-            draft_id = save_draft(deps.actions(), mail, body.body)
+            provider = dependencies.provider_for(target_account_id)
+            draft_id: str | None = save_draft(provider, mail, body.body)
         except HTTPException:
             raise
-        except Exception as e:
-            log.exception("draft failed")
-            raise HTTPException(502, f"Gmail draft failed: {e}") from e
+        except Exception as error:
+            logger.exception("draft failed")
+            raise HTTPException(502, f"draft failed: {error}") from error
+        finally:
+            if provider is not None:
+                close_providers([provider])
         if draft_id is None:
-            raise HTTPException(502, "Gmail draft failed")
-        return DraftOut(draft_id=draft_id)
+            raise HTTPException(502, "draft failed")
+        return DraftOut(draft_id=draft_id, account_id=target_account_id)
 
     return app
 
 
 def build_deps(settings: Settings) -> Deps:
-    """Real dependencies, each built on first use and then cached."""
-    store = Store(settings.db_path)
-    lock = threading.RLock()
-    gmail_lock = threading.RLock()  # one Gmail service is shared by all request threads
+    """Build the real dependencies, each created on first use and then cached.
+
+    The account registry is re-read on every `accounts()` call. Providers are never cached:
+    each `providers()` or `provider_for()` call builds fresh ones from the current registry
+    entry, so the per-run Sent lookup memo, the stored credentials and a re-added account
+    are never stale.
+
+    Args:
+        settings: Runtime settings.
+
+    Returns:
+        The dependencies for `create_app`.
+    """
+    store: Store = Store(settings.db_path)
+    lock: threading.RLock = threading.RLock()
     cache: dict[str, Any] = {}
+    registry: AccountRegistry = AccountRegistry(settings.accounts_path)
+    http_client: httpx.Client = httpx.Client()
 
     def once(key: str, make: Callable[[], Any]) -> Any:
+        """Create a value on first use and return the cached one afterwards.
+
+        Args:
+            key: Cache key.
+            make: Factory called once.
+
+        Returns:
+            The cached value.
+        """
         with lock:
             if key not in cache:
                 cache[key] = make()
             return cache[key]
 
-    def gmail() -> tuple[Any, Settings]:
-        def make():
-            from pigeon.gmail.auth import AuthRequired, get_service
+    def accounts() -> list[Account]:
+        """Return the registered accounts, re-reading the registry on every call.
 
-            # get_service is non-interactive: it never starts the OAuth flow from a request.
-            try:
-                service = get_service(settings)
-            except AuthRequired as e:
-                raise HTTPException(503, str(e)) from e
-            resolved = settings
-            if not settings.user_email:
-                with gmail_lock:
-                    profile = service.users().getProfile(userId="me").execute()
-                resolved = Settings(**{**settings.__dict__, "user_email": profile["emailAddress"]})
-            return service, resolved
+        Returns:
+            The accounts.
 
-        return once("gmail", make)
+        Raises:
+            HTTPException: 503 when the registry file is invalid.
+        """
+        try:
+            return registry.load()
+        except AccountRegistryError as error:
+            raise HTTPException(503, str(error)) from error
 
-    def ids():
+    def providers() -> tuple[ProviderSet, dict[str, str]]:
+        """Return the available providers and the unavailable ones with their reason.
+
+        Returns:
+            The providers by account id, and the `<ExceptionName>: <message>` reasons by
+            account id for the accounts that could not be built.
+        """
+        return build_providers(accounts(), settings, store, http_client)
+
+    def provider_for(account_id: str) -> MailProvider:
+        """Return the provider of an account.
+
+        Args:
+            account_id: Account identifier.
+
+        Returns:
+            The provider.
+
+        Raises:
+            HTTPException: 404 for an unknown account, 503 when not authorized.
+        """
+        for account in accounts():
+            if account.id == account_id:
+                try:
+                    return build_provider(account, settings, store, http_client)
+                except AuthRequired as error:
+                    raise HTTPException(503, str(error)) from error
+        raise HTTPException(404, f"unknown account {account_id}")
+
+    def load_agent_ids() -> Any:
+        """Load the provisioned agent ids.
+
+        Returns:
+            The ids.
+
+        Raises:
+            HTTPException: 503 when `pigeon provision` has not run.
+        """
         from pigeon.agents.provision import PigeonIds
 
-        loaded = PigeonIds.load(settings.ids_path)
+        loaded: PigeonIds | None = PigeonIds.load(settings.ids_path)
         if loaded is None:
             raise HTTPException(503, "run `pigeon provision` first")
         return loaded
 
-    def actions():
-        def make():
-            import httpx
+    def swarm() -> Any:
+        """Return the swarm runner.
 
-            from pigeon.gmail.actions import GmailActions
+        Returns:
+            The cached runner.
+        """
 
-            return GmailActions(gmail()[0], store, httpx.Client(), lock=gmail_lock)
+        def make() -> Any:
+            """Build the swarm runner.
 
-        return once("actions", make)
-
-    def swarm():
-        def make():
+            Returns:
+                The runner.
+            """
             import anthropic
 
             from pigeon.swarm.run import SwarmRunner
 
-            return SwarmRunner(anthropic.Anthropic(), ids(), settings.session_budget_cents)
+            return SwarmRunner(anthropic.Anthropic(), load_agent_ids(), settings.session_budget_cents)
 
         return once("swarm", make)
 
-    def reply():
-        def make():
+    def reply() -> Any:
+        """Return the reply assistant.
+
+        Returns:
+            The cached assistant.
+        """
+
+        def make() -> Any:
+            """Build the reply assistant.
+
+            Returns:
+                The assistant.
+            """
             import anthropic
 
             from pigeon.reply import ReplyAssistant
 
             return ReplyAssistant(
-                anthropic.Anthropic(), ids(), store, settings.session_budget_cents
+                anthropic.Anthropic(), load_agent_ids(), store, settings.session_budget_cents
             )
 
         return once("reply", make)
 
-    def fetch_mails() -> list[MailItem]:
-        from pigeon.gmail.fetch import GmailFetcher
+    def fetch(available: ProviderSet, unavailable: dict[str, str]) -> FetchResult:
+        """Fetch the mails of all accounts for one run.
 
-        service, resolved = gmail()
-        fetcher = GmailFetcher(
-            service, store, resolved.user_email, resolved.body_limit, lock=gmail_lock
-        )
-        return fetch_for_run(fetcher, store, resolved)
+        Args:
+            available: The providers the run built, by account id.
+            unavailable: The reasons for the accounts that could not be built.
+
+        Returns:
+            The fetch result.
+        """
+        return fetch_for_run(available, store, settings, unavailable=unavailable)
 
     return Deps(
         store=store,
         settings=settings,
-        actions=actions,
+        accounts=accounts,
+        providers=providers,
+        provider_for=provider_for,
         swarm=swarm,
         reply=reply,
-        fetch_mails=fetch_mails,
+        fetch=fetch,
     )

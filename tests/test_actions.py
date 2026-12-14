@@ -1,16 +1,23 @@
+"""Tests for the Gmail actions: labels, flags, trash, unsubscribe and drafts."""
+
 import base64
 import email
 import types
+from collections.abc import Callable
+from email.message import Message
+from threading import RLock
+from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from pigeon.gmail.actions import GmailActions
-from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES
-from pigeon.store import Store
-from pigeon.swarm.schema import Category, UnsubscribeInfo
+from pigeon.gmail.fetch import GMAIL_REQUEST_RETRIES, GmailFetcher
+from pigeon.store import ActionRecord, Store
+from pigeon.swarm.schema import Category, MailItem, UnsubscribeInfo
 from tests.test_store import make_mail
 
 
@@ -51,6 +58,8 @@ class FakeGmail:
     def _call(self, name, kw, result=None):
         def run():
             self.calls.append((name, kw))
+            if isinstance(self.fail.get(name), Exception):
+                raise self.fail[name]
             if name in self.fail:
                 raise HttpError(
                     resp=types.SimpleNamespace(status=self.fail[name], reason="Err"), content=b""
@@ -99,47 +108,73 @@ def test_ensure_labels_creates_only_missing_and_caches(store):
     assert len(svc.named("labels.list")) == 1
 
 
-def test_flag_important_adds_label_and_star(store):
-    svc = FakeGmail()
-    a = make_actions(store, svc)
-    assert a.flag_important("m1") is True
-    kw = svc.named("messages.modify")[0]
-    assert kw["id"] == "m1"
-    assert kw["body"]["addLabelIds"] == ["id-Pigeon/Important", "STARRED"]
+def test_flag_important_adds_label_and_star(store: Store) -> None:
+    """Flag important adds label and star.
+
+    Args:
+        store: The store fixture.
+    """
+    service: FakeGmail = FakeGmail()
+    gmail_actions: GmailActions = make_actions(store, service)
+    assert gmail_actions.flag_important(make_mail()) is True
+    keyword_arguments: dict[str, Any] = service.named("messages.modify")[0]
+    assert keyword_arguments["id"] == "m1"
+    assert keyword_arguments["body"]["addLabelIds"] == ["id-Pigeon/Important", "STARRED"]
     assert last_action(store).action == "flag_important"
     assert last_action(store).status == "ok"
 
 
-def test_label_category(store):
-    svc = FakeGmail()
-    a = make_actions(store, svc)
-    assert a.label_category("m1", Category.ad) is True
-    assert svc.named("messages.modify")[0]["body"]["addLabelIds"] == ["id-Pigeon/Ad"]
+def test_label_category(store: Store) -> None:
+    """Label category.
+
+    Args:
+        store: The store fixture.
+    """
+    service: FakeGmail = FakeGmail()
+    gmail_actions: GmailActions = make_actions(store, service)
+    assert gmail_actions.label_category(make_mail(), Category.ad) is True
+    assert service.named("messages.modify")[0]["body"]["addLabelIds"] == ["id-Pigeon/Ad"]
 
 
-def test_unsubscribe_one_click_posts_and_archives(store):
-    seen = []
+def test_unsubscribe_one_click_posts_and_archives(store: Store) -> None:
+    """A one-click unsubscribe POSTs, archives the mail and records the sender.
 
-    def handler(req):
-        seen.append(req)
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Record the request and answer 204.
+
+        Args:
+            request: The outgoing request.
+
+        Returns:
+            An empty 204 response.
+        """
+        seen.append(request)
         return httpx.Response(204)
 
-    svc = FakeGmail()
-    a = make_actions(store, svc, handler)
-    mail = make_mail()
-    assert a.unsubscribe(mail) is True
+    gmail: FakeGmail = FakeGmail()
+    actions: GmailActions = make_actions(store, gmail, handler)
+    mail: MailItem = make_mail()
+    assert actions.unsubscribe(mail) is True
     assert seen[0].method == "POST" and str(seen[0].url) == "https://x/u"
     assert parse_qs(seen[0].content.decode()) == {"List-Unsubscribe": ["One-Click"]}
-    body = svc.named("messages.modify")[0]["body"]
+    body: dict[str, Any] = gmail.named("messages.modify")[0]["body"]
     assert body["removeLabelIds"] == ["INBOX"]
     assert body["addLabelIds"] == ["id-Pigeon/Unsubscribed"]
-    assert store.was_unsubscribed("ann@example.com")
-    rec = store.list_actions()
-    assert [(r.action, r.status) for r in reversed(rec)] == [
+    assert store.was_unsubscribed("work", "ann@example.com")
+    records: list[ActionRecord] = store.list_actions()
+    assert [(record.action, record.status) for record in reversed(records)] == [
         ("unsubscribe", "ok"),
         ("archive", "ok"),
     ]
-    assert rec[1].detail == "one-click"
+    assert records[1].detail == "one-click"
 
 
 def test_unsubscribe_mailto_sends_message(store):
@@ -166,15 +201,23 @@ def test_unsubscribe_mail_uses_fixed_subject(store):
     assert msg.get_payload().strip() == ""
 
 
-def test_unsubscribe_failure_does_not_archive(store):
-    svc = FakeGmail()
-    a = make_actions(store, svc, lambda r: httpx.Response(500))
-    assert a.unsubscribe(make_mail()) is False
-    assert svc.named("messages.modify") == []
-    assert not store.was_unsubscribed("ann@example.com")
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("unsubscribe", "failed")
-    assert "500" in rec.detail
+def test_unsubscribe_failure_does_not_archive(store: Store) -> None:
+    """A failed unsubscribe neither archives the mail nor records the sender.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    gmail: FakeGmail = FakeGmail()
+    actions: GmailActions = make_actions(store, gmail, lambda request: httpx.Response(500))
+    assert actions.unsubscribe(make_mail()) is False
+    assert gmail.named("messages.modify") == []
+    assert not store.was_unsubscribed("work", "ann@example.com")
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("unsubscribe", "failed")
+    assert "500" in record.detail
 
 
 def test_unsubscribe_network_error_logged(store):
@@ -188,13 +231,21 @@ def test_unsubscribe_network_error_logged(store):
     assert svc.named("messages.modify") == []
 
 
-def test_unsubscribe_ok_but_archive_fails(store):
-    svc = FakeGmail(fail={"messages.modify": 500})
-    a = make_actions(store, svc)
-    assert a.unsubscribe(make_mail()) is True
-    assert store.was_unsubscribed("ann@example.com")
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("archive", "failed")
+def test_unsubscribe_ok_but_archive_fails(store: Store) -> None:
+    """The sender stays recorded as unsubscribed when only the archive step fails.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    gmail: FakeGmail = FakeGmail(fail={"messages.modify": 500})
+    actions: GmailActions = make_actions(store, gmail)
+    assert actions.unsubscribe(make_mail()) is True
+    assert store.was_unsubscribed("work", "ann@example.com")
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("archive", "failed")
 
 
 def test_unsubscribe_get_only_requires_allow_get(store):
@@ -221,42 +272,142 @@ def test_unsubscribe_without_header_skipped(store):
     assert last_action(store).status == "skipped"
 
 
-def test_trash_http_error_logged_failed(store):
-    svc = FakeGmail(fail={"messages.trash": 404})
-    a = make_actions(store, svc)
-    assert a.trash("m1") is False
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("trash", "failed")
-    assert "404" in rec.detail
+def test_trash_http_error_logged_failed(store: Store) -> None:
+    """Trash http error logged failed.
+
+    Args:
+        store: The store fixture.
+    """
+    service: FakeGmail = FakeGmail(fail={"messages.trash": 404})
+    gmail_actions: GmailActions = make_actions(store, service)
+    assert gmail_actions.trash(make_mail()) is False
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("trash", "failed")
+    assert "404" in record.detail
 
 
-def test_trash_ok(store):
-    svc = FakeGmail()
-    assert make_actions(store, svc).trash("m1") is True
-    assert svc.named("messages.trash")[0]["id"] == "m1"
+def test_trash_ok(store: Store) -> None:
+    """Trash ok.
+
+    Args:
+        store: The store fixture.
+    """
+    service: FakeGmail = FakeGmail()
+    assert make_actions(store, service).trash(make_mail()) is True
+    assert service.named("messages.trash")[0]["id"] == "m1"
 
 
-def test_create_draft_threads_reply(store):
-    svc = FakeGmail()
-    a = make_actions(store, svc)
-    mail = make_mail(subject="Lunch?")
-    assert a.create_draft(mail, "Sure!") == "draft1"
-    body = svc.named("drafts.create")[0]["body"]
+def test_trash_calls_gmail_with_native_id(store: Store) -> None:
+    """Trashing a scoped mail calls Gmail with the native id and logs the scoped id.
+
+    Args:
+        store: Store that receives the action log.
+
+    Returns:
+        None.
+    """
+    service: FakeGmail = FakeGmail()
+    assert make_actions(store, service).trash(make_mail("work:m1")) is True
+    assert service.named("messages.trash")[0]["id"] == "m1"
+    assert last_action(store).mail_id == "work:m1"
+
+
+def test_create_draft_threads_reply(store: Store) -> None:
+    """Create draft threads reply.
+
+    Args:
+        store: The store fixture.
+    """
+    service: FakeGmail = FakeGmail()
+    gmail_actions: GmailActions = make_actions(store, service)
+    mail: MailItem = make_mail(subject="Lunch?")
+    assert gmail_actions.create_draft(mail, "Sure!", "me@x.com", mail.thread_id) == "draft1"
+    body: dict[str, Any] = service.named("drafts.create")[0]["body"]
     assert body["message"]["threadId"] == mail.thread_id
-    msg = email.message_from_bytes(base64.urlsafe_b64decode(body["message"]["raw"]))
-    assert msg["In-Reply-To"] == "<a@b>" and msg["References"] == "<a@b>"
-    assert msg["To"] == "ann@example.com" and msg["Subject"] == "Re: Lunch?"
-    assert msg.get_payload(decode=True).decode().strip() == "Sure!"
+    message: Message = email.message_from_bytes(base64.urlsafe_b64decode(body["message"]["raw"]))
+    assert message["In-Reply-To"] == "<a@b>" and message["References"] == "<a@b>"
+    assert message["To"] == "ann@example.com" and message["Subject"] == "Re: Lunch?"
+    assert message.get_payload(decode=True).decode().strip() == "Sure!"
 
 
-def test_create_draft_no_double_re_and_failure(store):
-    svc = FakeGmail()
-    a = make_actions(store, svc)
-    a.create_draft(make_mail(subject="RE: x"), "b")
-    raw = svc.named("drafts.create")[0]["body"]["message"]["raw"]
+def test_create_draft_no_double_re_and_failure(store: Store) -> None:
+    """Create draft no double re and failure.
+
+    Args:
+        store: The store fixture.
+    """
+    service: FakeGmail = FakeGmail()
+    gmail_actions: GmailActions = make_actions(store, service)
+    gmail_actions.create_draft(make_mail(subject="RE: x"), "b", "me@x.com", None)
+    raw: str = service.named("drafts.create")[0]["body"]["message"]["raw"]
     assert email.message_from_bytes(base64.urlsafe_b64decode(raw))["Subject"] == "RE: x"
-    bad = make_actions(store, FakeGmail(fail={"drafts.create": 403}))
-    assert bad.create_draft(make_mail(), "b") is None
+    bad: GmailActions = make_actions(store, FakeGmail(fail={"drafts.create": 403}))
+    assert bad.create_draft(make_mail(), "b", "me@x.com", None) is None
+    assert last_action(store).status == "failed"
+
+
+_NON_HTTP_FAILURES: list[Exception] = [
+    OSError("connection reset"),
+    TimeoutError("timed out"),
+    RefreshError("token revoked"),
+]
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_label_category_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token is logged as failed, not raised.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"messages.modify": error})
+    assert make_actions(store, service).label_category(make_mail(), Category.ad) is False
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("label_category", "failed")
+    assert type(error).__name__ in record.detail
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_trash_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token on trash is logged as failed.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"messages.trash": error})
+    assert make_actions(store, service).trash(make_mail()) is False
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("trash", "failed")
+    assert type(error).__name__ in record.detail
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_create_draft_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token on draft creation is logged as failed.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"drafts.create": error})
+    assert make_actions(store, service).create_draft(make_mail(), "b", "me@x.com", None) is None
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("create_draft", "failed")
+    assert type(error).__name__ in record.detail
+
+
+@pytest.mark.parametrize("error", _NON_HTTP_FAILURES)
+def test_flag_important_logs_non_http_failure(store: Store, error: Exception) -> None:
+    """A connection error or a revoked token on flagging is logged as failed.
+
+    Args:
+        store: The store fixture.
+        error: Exception raised by the fake Gmail service.
+    """
+    service: FakeGmail = FakeGmail(fail={"labels.list": error})
+    assert make_actions(store, service).flag_important(make_mail()) is False
     assert last_action(store).status == "failed"
 
 
@@ -268,16 +419,25 @@ def test_create_draft_no_double_re_and_failure(store):
         "mailto:not-an-address",
     ],
 )
-def test_unsubscribe_mailto_header_injection_rejected(store, mailto):
-    svc = FakeGmail()
-    a = make_actions(store, svc)
-    mail = make_mail(list_unsubscribe=UnsubscribeInfo(mailto=mailto))
-    assert a.unsubscribe(mail) is False
-    assert svc.named("messages.send") == []
-    assert svc.named("messages.modify") == []
-    assert not store.was_unsubscribed("ann@example.com")
-    rec = last_action(store)
-    assert (rec.action, rec.status) == ("unsubscribe", "failed") and rec.detail
+def test_unsubscribe_mailto_header_injection_rejected(store: Store, mailto: str) -> None:
+    """A malformed or injected mailto address is rejected and nothing is sent.
+
+    Args:
+        store: The store fixture.
+        mailto: The hostile or invalid mailto value.
+
+    Returns:
+        None.
+    """
+    gmail: FakeGmail = FakeGmail()
+    actions: GmailActions = make_actions(store, gmail)
+    mail: MailItem = make_mail(list_unsubscribe=UnsubscribeInfo(mailto=mailto))
+    assert actions.unsubscribe(mail) is False
+    assert gmail.named("messages.send") == []
+    assert gmail.named("messages.modify") == []
+    assert not store.was_unsubscribed("work", "ann@example.com")
+    record: ActionRecord = last_action(store)
+    assert (record.action, record.status) == ("unsubscribe", "failed") and record.detail
 
 
 class _OverlapReq:
@@ -314,24 +474,34 @@ class OverlapGmail(FakeGmail):
         return types.SimpleNamespace(get=lambda **kw: _OverlapReq(self, {"messages": []}))
 
 
-def test_gmail_calls_serialized(store):
+def test_gmail_calls_serialized(store: Store) -> None:
+    """Gmail calls serialized.
+
+    Args:
+        store: The store fixture.
+    """
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from pigeon.gmail.fetch import GmailFetcher
-
-    svc = OverlapGmail()
-    lock = threading.RLock()
-    http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
-    a = GmailActions(svc, store, http, lock=lock)
-    f = GmailFetcher(svc, store, "me@x.com", 2000, lock=lock)
-    a.ensure_labels()
-    jobs = [lambda i=i: a.trash(f"m{i}") for i in range(8)]
-    jobs += [lambda i=i: a.label_category(f"m{i}", Category.ad) for i in range(8)]
-    jobs += [lambda i=i: f.has_sent_to(f"x{i}@y.com") for i in range(8)]
+    service: OverlapGmail = OverlapGmail()
+    lock: RLock = threading.RLock()
+    http: httpx.Client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    )
+    gmail_actions: GmailActions = GmailActions(service, store, http, lock=lock)
+    future: GmailFetcher = GmailFetcher(service, store, "work", "me@x.com", 2000, lock=lock)
+    gmail_actions.ensure_labels()
+    jobs: list[Callable[[], bool]] = [
+        lambda index=index: gmail_actions.trash(make_mail(f"work:m{index}")) for index in range(8)
+    ]
+    jobs += [
+        lambda index=index: gmail_actions.label_category(make_mail(f"work:m{index}"), Category.ad)
+        for index in range(8)
+    ]
+    jobs += [lambda index=index: future.has_sent_to(f"x{index}@y.com") for index in range(8)]
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(lambda job: job(), jobs))
-    assert svc.max_active == 1
+    assert service.max_active == 1
 
 
 def test_gmail_default_lock_is_private(store):

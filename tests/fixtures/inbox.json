@@ -1,6 +1,6 @@
 [
   {
-    "id": "m01",
+    "id": "work:m01",
     "thread_id": "t-m01",
     "from_name": "Dana Whitfield",
     "from_addr": "dana@acme-corp.example.com",
@@ -23,10 +23,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m01",
+    "account_id": "work"
   },
   {
-    "id": "m02",
+    "id": "work:m02",
     "thread_id": "t-m02",
     "from_name": "Raj Patel",
     "from_addr": "raj@acme-corp.example.com",
@@ -49,10 +51,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m02",
+    "account_id": "work"
   },
   {
-    "id": "m03",
+    "id": "work:m03",
     "thread_id": "t-m03",
     "from_name": "Sam Lee",
     "from_addr": "sam@family.example.org",
@@ -75,10 +79,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m03",
+    "account_id": "work"
   },
   {
-    "id": "m04",
+    "id": "work:m04",
     "thread_id": "t-m04",
     "from_name": "Shop Example",
     "from_addr": "orders@shop.example.com",
@@ -101,10 +107,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m04",
+    "account_id": "work"
   },
   {
-    "id": "m05",
+    "id": "work:m05",
     "thread_id": "t-m05",
     "from_name": "Rail Example",
     "from_addr": "tickets@rail.example.com",
@@ -127,10 +135,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m05",
+    "account_id": "work"
   },
   {
-    "id": "m06",
+    "id": "work:m06",
     "thread_id": "t-m06",
     "from_name": "CI Bot",
     "from_addr": "noreply@ci.example.com",
@@ -153,10 +163,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m06",
+    "account_id": "work"
   },
   {
-    "id": "m07",
+    "id": "home:m07",
     "thread_id": "t-m07",
     "from_name": "Calendar",
     "from_addr": "calendar@cal.example.com",
@@ -179,10 +191,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": false,
       "one_click": false
-    }
+    },
+    "native_id": "m07",
+    "account_id": "home"
   },
   {
-    "id": "m08",
+    "id": "home:m08",
     "thread_id": "t-m08",
     "from_name": "Weekly Digest",
     "from_addr": "news@digest.example.com",
@@ -209,10 +223,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": true,
       "one_click": true
-    }
+    },
+    "native_id": "m08",
+    "account_id": "home"
   },
   {
-    "id": "m09",
+    "id": "home:m09",
     "thread_id": "t-m09",
     "from_name": "DealZone",
     "from_addr": "promo@dealzone.example.com",
@@ -239,10 +255,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": true,
       "one_click": true
-    }
+    },
+    "native_id": "m09",
+    "account_id": "home"
   },
   {
-    "id": "m10",
+    "id": "home:m10",
     "thread_id": "t-m10",
     "from_name": "MegaMart",
     "from_addr": "offers@megamart.example.com",
@@ -269,10 +287,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": true,
       "one_click": false
-    }
+    },
+    "native_id": "m10",
+    "account_id": "home"
   },
   {
-    "id": "m11",
+    "id": "home:m11",
     "thread_id": "t-m11",
     "from_name": "TravelNow",
     "from_addr": "deals@travelnow.example.com",
@@ -299,10 +319,12 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": true,
       "one_click": false
-    }
+    },
+    "native_id": "m11",
+    "account_id": "home"
   },
   {
-    "id": "m12",
+    "id": "home:m12",
     "thread_id": "t-m12",
     "from_name": "Bookworm",
     "from_addr": "hello@bookworm.example.com",
@@ -329,6 +351,8 @@
       "thread_started_by_user": false,
       "has_list_unsubscribe": true,
       "one_click": true
-    }
+    },
+    "native_id": "m12",
+    "account_id": "home"
   }
 ]

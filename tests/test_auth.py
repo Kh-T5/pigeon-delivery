@@ -1,118 +1,209 @@
+"""Tests for the per-account Gmail OAuth helpers."""
+
+from __future__ import annotations
+
 import os
 import stat
-from types import SimpleNamespace as NS
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from google.auth.exceptions import RefreshError
 
-from pigeon.config import Settings
+from pigeon.accounts.errors import AuthRequired
 from pigeon.gmail import auth
 
 
-def _settings(tmp_path, token=True):
-    path = tmp_path / "token.json"
-    if token:
-        path.write_text("{}")
-    return Settings(token_path=path, credentials_path=tmp_path / "credentials.json")
+class FakeCredentials:
+    """Stand-in for Google credentials."""
 
+    def __init__(
+        self,
+        valid: bool = False,
+        expired: bool = True,
+        refresh_token: str | None = "r",
+        error: Exception | None = None,
+    ) -> None:
+        """Create the credentials.
 
-class FakeCreds:
-    def __init__(self, valid=False, expired=True, refresh_token="r", error=None):
-        self.valid, self.expired, self.refresh_token, self.error = (
-            valid, expired, refresh_token, error
-        )  # fmt: skip
+        Args:
+            valid: Whether the credentials are already valid.
+            expired: Whether the credentials are expired.
+            refresh_token: Refresh token, or None.
+            error: Exception raised by `refresh`, or None.
+        """
+        self.valid: bool = valid
+        self.expired: bool = expired
+        self.refresh_token: str | None = refresh_token
+        self.error: Exception | None = error
 
-    def refresh(self, request):
+    def refresh(self, request: Any) -> None:
+        """Refresh the credentials.
+
+        Args:
+            request: Transport request object.
+
+        Raises:
+            Exception: The configured error, when one is set.
+        """
         if self.error:
             raise self.error
         self.valid = True
 
-    def to_json(self):
+    def to_json(self) -> str:
+        """Serialize the credentials.
+
+        Returns:
+            A fixed JSON text.
+        """
         return '{"token": "t"}'
 
 
 @pytest.fixture
-def no_flow(monkeypatch):
-    monkeypatch.setattr(auth, "build", lambda *a, **kw: "service")
+def no_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test if the interactive flow starts, and fake the service builder.
+
+    Args:
+        monkeypatch: Pytest fixture used to replace the OAuth functions.
+    """
+    monkeypatch.setattr(auth, "build", lambda *arguments, **keyword_arguments: "service")
     monkeypatch.setattr(
         auth.InstalledAppFlow,
         "from_client_secrets_file",
-        lambda *a, **kw: pytest.fail("interactive flow must not start"),
+        lambda *arguments, **keyword_arguments: pytest.fail("interactive flow must not start"),
     )
 
 
-def _creds(monkeypatch, creds):
-    monkeypatch.setattr(auth.Credentials, "from_authorized_user_file", lambda *a, **kw: creds)
+def use_credentials(monkeypatch: pytest.MonkeyPatch, credentials: FakeCredentials) -> None:
+    """Make the token loader return the given credentials.
+
+    Args:
+        monkeypatch: Pytest fixture used to replace the loader.
+        credentials: Credentials to return.
+    """
+    monkeypatch.setattr(
+        auth.Credentials,
+        "from_authorized_user_file",
+        lambda *arguments, **keyword_arguments: credentials,
+    )
 
 
-def test_noninteractive_refresh_error_raises_auth_required(tmp_path, monkeypatch, no_flow):
-    _creds(monkeypatch, FakeCreds(error=RefreshError("invalid_grant")))
-    with pytest.raises(auth.AuthRequired, match="pigeon auth"):
-        auth.get_service(_settings(tmp_path))
+def make_token(tmp_path: Path, exists: bool = True) -> Path:
+    """Return the token path of the test account, creating the file when asked.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        exists: Whether to create the file.
+
+    Returns:
+        The token path.
+    """
+    path: Path = tmp_path / "tokens" / "work.json"
+    if exists:
+        path.parent.mkdir()
+        path.write_text("{}")
+    return path
 
 
-def test_noninteractive_missing_or_unrefreshable_raises(tmp_path, monkeypatch, no_flow):
-    with pytest.raises(auth.AuthRequired):
-        auth.get_service(_settings(tmp_path, token=False))
-    _creds(monkeypatch, FakeCreds(refresh_token=None))
-    with pytest.raises(auth.AuthRequired):
-        auth.get_service(_settings(tmp_path))
+def test_get_service_missing_token_names_account(tmp_path: Path, no_flow: None) -> None:
+    """A missing token raises AuthRequired naming the account.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        no_flow: Fixture that forbids the interactive flow.
+    """
+    with pytest.raises(AuthRequired, match="pigeon accounts auth work"):
+        auth.get_service(tmp_path / "credentials.json", make_token(tmp_path, False), "work")
 
 
-def test_noninteractive_refresh_ok_saves_token(tmp_path, monkeypatch, no_flow):
-    _creds(monkeypatch, FakeCreds())
-    s = _settings(tmp_path)
-    assert auth.get_service(s) == "service"
-    assert s.token_path.read_text() == '{"token": "t"}'
+def test_noninteractive_refresh_error_raises_auth_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_flow: None
+) -> None:
+    """A rejected refresh raises AuthRequired without starting the flow.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the token loader.
+        no_flow: Fixture that forbids the interactive flow.
+    """
+    use_credentials(monkeypatch, FakeCredentials(error=RefreshError("invalid_grant")))
+    with pytest.raises(AuthRequired, match="work"):
+        auth.get_service(tmp_path / "credentials.json", make_token(tmp_path), "work")
 
 
-def test_interactive_runs_flow_after_refresh_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(auth, "build", lambda *a, **kw: "service")
-    _creds(monkeypatch, FakeCreds(error=RefreshError("invalid_grant")))
-    flow = NS(run_local_server=lambda port: FakeCreds(valid=True))
-    monkeypatch.setattr(auth.InstalledAppFlow, "from_client_secrets_file", lambda *a: flow)
-    s = _settings(tmp_path)
-    assert auth.get_service(s, interactive=True) == "service"
-    assert s.token_path.read_text() == '{"token": "t"}'
+def test_noninteractive_unrefreshable_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_flow: None
+) -> None:
+    """A token without a refresh token raises AuthRequired.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the token loader.
+        no_flow: Fixture that forbids the interactive flow.
+    """
+    use_credentials(monkeypatch, FakeCredentials(refresh_token=None))
+    with pytest.raises(AuthRequired):
+        auth.get_service(tmp_path / "credentials.json", make_token(tmp_path), "work")
 
 
-def test_token_written_0600(tmp_path):
-    path = tmp_path / "token.json"
+def test_noninteractive_refresh_ok_saves_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_flow: None
+) -> None:
+    """A successful refresh saves the token and returns the service.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the token loader.
+        no_flow: Fixture that forbids the interactive flow.
+    """
+    use_credentials(monkeypatch, FakeCredentials())
+    token_path: Path = make_token(tmp_path)
+    assert auth.get_service(tmp_path / "credentials.json", token_path, "work") == "service"
+    assert token_path.read_text() == '{"token": "t"}'
+
+
+def test_interactive_runs_flow_and_creates_private_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The interactive flow writes the token into a 0700 directory it creates.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the OAuth functions.
+    """
+    monkeypatch.setattr(auth, "build", lambda *arguments, **keyword_arguments: "service")
+    flow: SimpleNamespace = SimpleNamespace(
+        run_local_server=lambda port: FakeCredentials(valid=True)
+    )
+    monkeypatch.setattr(auth.InstalledAppFlow, "from_client_secrets_file", lambda *arguments: flow)
+    token_path: Path = make_token(tmp_path, False)
+    result: Any = auth.get_service(
+        tmp_path / "credentials.json", token_path, "work", interactive=True
+    )
+    assert result == "service"
+    assert token_path.read_text() == '{"token": "t"}'
+    assert stat.S_IMODE(token_path.parent.stat().st_mode) == 0o700
+
+
+def test_token_written_0600(tmp_path: Path) -> None:
+    """Tokens are owner-only, even when the file already existed.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    path: Path = tmp_path / "token.json"
     path.write_text("old")
     os.chmod(path, 0o644)
     auth.write_token(path, "secret")
     assert path.read_text() == "secret"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    new = tmp_path / "new.json"
-    auth.write_token(new, "s")
-    assert stat.S_IMODE(new.stat().st_mode) == 0o600
 
 
-def test_api_maps_auth_required_to_503(tmp_path, monkeypatch):
-    from fastapi import HTTPException
-
-    from pigeon.api import build_deps
-
-    def expired(settings, interactive=False):
-        assert interactive is False
-        raise auth.AuthRequired()
-
-    monkeypatch.setattr(auth, "get_service", expired)
-    s = _settings(tmp_path)
-    deps = build_deps(Settings(**{**s.__dict__, "db_path": tmp_path / "p.db"}))
-    with pytest.raises(HTTPException) as exc:
-        deps.actions()
-    assert exc.value.status_code == 503 and exc.value.detail == "run `pigeon auth` first"
-
-
-def test_cli_prints_auth_required(tmp_path, monkeypatch):
-    from pigeon import cli
-
-    def expired(settings, interactive=False):
-        raise auth.AuthRequired()
-
-    monkeypatch.setattr(auth, "get_service", expired)
-    monkeypatch.setenv("PIGEON_DB_PATH", str(tmp_path / "p.db"))
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["approve", "1", "--yes"])
-    assert exc.value.code == "run `pigeon auth` first"
+def test_fetch_profile_address_is_lowercased() -> None:
+    """The profile address is returned in lowercase."""
+    profile: dict[str, str] = {"emailAddress": "Me@Example.com"}
+    execute: SimpleNamespace = SimpleNamespace(execute=lambda: profile)
+    users: SimpleNamespace = SimpleNamespace(getProfile=lambda userId: execute)
+    service: SimpleNamespace = SimpleNamespace(users=lambda: users)
+    assert auth.fetch_profile_address(service) == "me@example.com"
