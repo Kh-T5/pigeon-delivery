@@ -29,3 +29,6 @@ DerivedData/
 accounts.json
 tokens/
 pigeon.db.v1-*.bak
+
+# Agent handoff documents (local only)
+docs/handoffs/
