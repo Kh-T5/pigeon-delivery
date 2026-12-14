@@ -244,6 +244,27 @@ def create_app(deps: Deps) -> FastAPI:
             raise HTTPException(404, f"mail {mail_id} not found")
         return mail
 
+    def approval_provider_for(account_id: str) -> MailProvider:
+        """Return the provider of an account for an approval, where 404 means an unknown approval.
+
+        Args:
+            account_id: Account the mail of the approval belongs to.
+
+        Returns:
+            The provider.
+
+        Raises:
+            HTTPException: 503 naming the account when it is not registered or not authorized.
+        """
+        try:
+            return deps.provider_for(account_id)
+        except HTTPException as error:
+            if error.status_code == 404:
+                raise HTTPException(
+                    503, f"account {account_id} is not registered or was removed"
+                ) from error
+            raise
+
     def resolve(approval_id: int, approve: bool) -> Approval:
         """Resolve one approval. A rejection needs no mailbox access.
 
@@ -264,7 +285,7 @@ def create_app(deps: Deps) -> FastAPI:
             raise KeyError(f"approval {approval_id} not found")
         if approval.status != "pending":
             raise ValueError(f"approval {approval_id} is already {approval.status}")
-        return resolve_approval(store, deps.provider_for, approval_id, approve)
+        return resolve_approval(store, approval_provider_for, approval_id, approve)
 
     @app.get("/accounts", response_model=list[AccountOut])
     def get_accounts() -> list[AccountOut]:

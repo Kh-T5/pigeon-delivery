@@ -9,7 +9,7 @@ Conventions:
 - `run_id` is a string (a 32-character hex id).
 - Mail ids are account-scoped: `<account_id>:<native_id>`, for example `work:18c2f`. The colon is path-safe and the id is used as-is in paths such as `/mails/work:18c2f`. `account_id` matches `^[a-z0-9][a-z0-9-]{0,31}$`.
 - `?account=` is a repeatable query filter (`?account=work&account=home`) on `GET /digest/today`, `GET /mails`, `GET /approvals` and `GET /actions`. An unknown account id matches nothing and is not an error, because the mails of a removed account stay filterable.
-- `503` on an endpoint that needs Gmail or the swarm means setup is incomplete: `"run `pigeon auth` first"` (no Gmail token, or the token expired or was revoked and cannot be refreshed; the server never opens the sign-in itself) or `"run `pigeon provision` first"`. Read-only endpoints and rejecting an approval never need either.
+- `503` on an endpoint that needs one account's mailbox or the swarm means setup is incomplete: ``"run `pigeon accounts auth <id>` first"`` (the account has no stored token or password, or the token expired or was revoked and cannot be refreshed; the server never opens the sign-in itself), ``"run `pigeon provision` first"``, or, on `POST /approvals/{id}`, an account that is no longer registered. Read-only endpoints and rejecting an approval never need either. `POST /runs` is different: a missing login of one account is reported in `RunSummary.accounts` and makes the run `partial`, never a `503`.
 
 ## Shared shapes
 
@@ -110,11 +110,11 @@ Pending approvals, oldest first. Response: `[Approval]`.
 
 ### POST /approvals/{id}
 
-Request: `{"approve": true}`. Approving runs the action in Gmail (trash or unsubscribe); `false` rejects without touching Gmail.
+Request: `{"approve": true}`. Approving runs the action in the mail account (trash or unsubscribe); `false` rejects without touching Gmail.
 
 Response: the updated `Approval`, e.g. `"status": "done"`, `"rejected"` or `"failed"`.
 
-Errors: `404` unknown approval, `409` approval is not pending, `503` the account of the mail is not set up or was removed (approve only; the approval stays `pending`).
+Errors: `404` unknown approval, `409` approval is not pending, `503` the account of the mail is not authorized or is no longer registered (approve only; the detail names the account and the approval stays `pending`; `404` always means an unknown approval).
 
 ### POST /approvals/batch
 
@@ -136,7 +136,7 @@ Response, one entry per id, same order:
 ]
 ```
 
-`error` is `"not found"`, `"not pending"`, or another message (for example the `503` detail when Gmail is not set up).
+`error` is `"not found"`, `"not pending"`, or another message (for example the `503` detail when the account of the mail is not authorized or no longer registered).
 
 ### GET /actions?limit=&account=
 
@@ -169,7 +169,7 @@ A dry run never changes the server state. It takes no Gmail actions, and its mai
 
 `dry_run_store` is a string: the path of the dry-run database file for a dry run, and `""` for a live run.
 
-Only one run executes at a time, including a `pigeon run` started from the CLI or cron in another process (a run still marked running that started under 2 hours ago). Errors: `409` a run is already in progress (`"run already in progress"`), `422` missing body or `dry_run`, `503` Gmail or swarm not set up, `500` unexpected failure.
+Only one run executes at a time, including a `pigeon run` started from the CLI or cron in another process (a run still marked running that started under 2 hours ago). Errors: `409` a run is already in progress (`"run already in progress"`), `422` missing body or `dry_run`, `503` the swarm is not provisioned (``run `pigeon provision` first``) or the account registry file is invalid, `500` unexpected failure. An account that is not authorized or whose login fails never gives a `503`: it appears in `accounts` and the run is `partial`. With no account registered, a live run fetches nothing and returns `processed: 0` with an empty `accounts` and status `ok`.
 
 ### POST /mails/{id}/chat
 

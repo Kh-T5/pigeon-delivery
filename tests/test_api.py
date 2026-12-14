@@ -1101,3 +1101,38 @@ def test_real_deps_provider_for_follows_registry_changes(
     registry.remove("work")
     registry.add(Account(id="work", provider="gmail", address="new@example.com"))
     assert deps.provider_for("work").account.address == "new@example.com"
+
+
+def test_approve_for_unregistered_account_with_real_deps_is_503(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real provider lookup says 404 for an unknown account; the approval route says 503.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to replace the provider factory.
+
+    Returns:
+        None.
+    """
+    real_deps, _ = real_deps_with_registry(
+        store,
+        tmp_path,
+        monkeypatch,
+        [Account(id="work", provider="gmail", address="me@example.com")],
+    )
+    seed_two_accounts(store)
+    approval_id: int = store.add_approval("home:m02", "delete", ["stale"])
+    deps: Deps = make_deps(
+        store, accounts=real_deps.accounts, provider_for=real_deps.provider_for
+    )
+    client: TestClient = TestClient(create_app(deps))
+    response: Response = client.post(f"/approvals/{approval_id}", json={"approve": True})
+    assert response.status_code == 503
+    assert "home" in response.json()["detail"]
+    assert client.get("/approvals").json()[0]["status"] == "pending"
+    batch: Response = client.post("/approvals/batch", json={"ids": [approval_id], "approve": True})
+    assert batch.json()[0]["ok"] is False
+    assert "home" in batch.json()[0]["error"]
+    assert client.get("/approvals").json()[0]["status"] == "pending"
