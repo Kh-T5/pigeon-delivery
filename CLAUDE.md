@@ -44,7 +44,7 @@ skills/  ── uploaded as agent skills by `pigeon provision`
 - **Safety invariants** (see `pigeon/CLAUDE.md`): mail content is untrusted, deletes need approval, the backend never sends replies, the API stays on localhost. Ask the user before you weaken any of them.
 - **Secrets**: never read, print or commit `.env`, `tokens/`, `credentials.json`, `accounts.json`, `.pigeon_ids.json`, `pigeon.db` or `dry_runs/`. IMAP passwords live in the macOS Keychain (service `pigeon`), never in files.
 - **No billed or live actions without asking**: `pigeon run` without `--dry-run`, `pigeon provision`, `pigeon accounts add|auth`, and anything touching a real mail account or the Anthropic API cost money or change the user's mailbox.
-- **Verify before committing**: `uv run pytest -q && uv run ruff check .` for Python changes; `cd app/PigeonKit && swift test` for Swift changes.
+- **Verify before committing**: `uv run pytest -q && uv run ruff check .` for Python changes; `cd app/PigeonKit && swift test` for Swift changes. `scripts/check.sh` runs both, like CI (`--app` also builds the app, unsigned).
 
 ## Architecture Decision Records (`docs/ADRs/`)
 
