@@ -699,10 +699,60 @@ def test_existing_v2_database_gains_new_tables(tmp_path: Path) -> None:
     first.close()
     connection: sqlite3.Connection = sqlite3.connect(path)
     connection.execute("DROP TABLE mail_attempts")
+    connection.execute("DROP TABLE spend")
     connection.commit()
     connection.close()
     second: Store = Store(path)
     assert not list(tmp_path.glob("*.bak"))
     assert second.get_mail("work:m1") is not None
     assert not second.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    second.record_spend("run", False, 5)
+    assert second.run_list_cost_cents("run") == 5
     second.close()
+
+
+def test_spend_since_sums_rows_after_the_moment(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only rows recorded at or after the moment are summed.
+
+    Args:
+        store: Fresh store.
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    reference: datetime = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    for offset, cents in ((timedelta(hours=2), 100), (timedelta(hours=1), 150), (timedelta(0), 25)):
+        monkeypatch.setattr("pigeon.store._now", lambda offset=offset: reference - offset)
+        store.record_spend("run", False, cents)
+    assert store.spend_since(reference - timedelta(minutes=90)) == 175
+
+
+def test_spend_since_is_zero_without_rows(store: Store) -> None:
+    """An empty ledger sums to zero.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    assert store.spend_since(datetime(2026, 1, 1, tzinfo=UTC)) == 0
+
+
+def test_run_list_cost_sums_one_run(store: Store) -> None:
+    """The cost of a run sums only its own rows.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    store.record_spend("a", False, 100)
+    store.record_spend("a", True, 50)
+    store.record_spend("b", False, 7)
+    assert store.run_list_cost_cents("a") == 150
+    assert store.run_list_cost_cents("missing") == 0

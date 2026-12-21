@@ -81,6 +81,14 @@ CREATE TABLE IF NOT EXISTS mail_attempts (
     last_error TEXT NOT NULL DEFAULT '',
     parked_at TEXT
 );
+CREATE TABLE IF NOT EXISTS spend (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    dry_run INTEGER NOT NULL,
+    list_cost_cents INTEGER NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS spend_at ON spend (at);
 """
 
 
@@ -1085,3 +1093,50 @@ class Store:
             self.db.execute("DELETE FROM mail_attempts WHERE mail_id = ?", (mail_id,))
         self.db.commit()
         return len(targets)
+
+    @_locked
+    def record_spend(self, run_id: str, dry_run: bool, list_cost_cents: int) -> None:
+        """Append one batch cost to the spend ledger.
+
+        Args:
+            run_id: The run that spent the money.
+            dry_run: Whether the run was a dry run.
+            list_cost_cents: List cost of the batch, in cents.
+        """
+        self.db.execute(
+            "INSERT INTO spend (run_id, dry_run, list_cost_cents, at) VALUES (?, ?, ?, ?)",
+            (run_id, int(dry_run), list_cost_cents, _timestamp(_now())),
+        )
+        self.db.commit()
+
+    @_locked
+    def spend_since(self, moment: datetime) -> int:
+        """Sum the list cost recorded at or after a moment.
+
+        Args:
+            moment: Start of the window.
+
+        Returns:
+            The total list cost in cents, 0 when nothing was recorded.
+        """
+        row: sqlite3.Row = self.db.execute(
+            "SELECT COALESCE(SUM(list_cost_cents), 0) AS total FROM spend WHERE at >= ?",
+            (_timestamp(moment),),
+        ).fetchone()
+        return int(row["total"])
+
+    @_locked
+    def run_list_cost_cents(self, run_id: str) -> int:
+        """Sum the list cost recorded for one run.
+
+        Args:
+            run_id: The run id.
+
+        Returns:
+            The total list cost in cents, 0 when nothing was recorded.
+        """
+        row: sqlite3.Row = self.db.execute(
+            "SELECT COALESCE(SUM(list_cost_cents), 0) AS total FROM spend WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return int(row["total"])
