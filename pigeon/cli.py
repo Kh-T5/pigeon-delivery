@@ -613,25 +613,28 @@ def _command_retry(arguments: argparse.Namespace, settings: Settings) -> None:
         SystemExit: With code 1 when a given id is not parked.
     """
     store: Store = Store(settings.db_path)
-    parked_ids: set[str] = store.list_parked_mail_ids()
-    if arguments.list_:
-        for parked_id in sorted(parked_ids):
-            print(parked_id)
-        return
-    if arguments.parked and not parked_ids:
-        print("no parked mail")
-        return
-    requested_ids: list[str] | None = None if arguments.parked else list(arguments.mail_ids)
-    unknown_ids: list[str] = [
-        mail_id for mail_id in (requested_ids or []) if mail_id not in parked_ids
-    ]
-    for mail_id in unknown_ids:
-        print(f"not parked: {mail_id}")
-    unparked_count: int = store.unpark(requested_ids)
-    if unparked_count:
-        print(f"unparked {unparked_count} mail(s); they will be retried on the next run")
-    if unknown_ids:
-        sys.exit(1)
+    try:
+        parked_ids: set[str] = store.list_parked_mail_ids()
+        if arguments.list_:
+            for parked_id in sorted(parked_ids):
+                print(parked_id)
+            return
+        if arguments.parked and not parked_ids:
+            print("no parked mail")
+            return
+        requested_ids: list[str] | None = None if arguments.parked else list(arguments.mail_ids)
+        unknown_ids: list[str] = [
+            mail_id for mail_id in (requested_ids or []) if mail_id not in parked_ids
+        ]
+        for mail_id in unknown_ids:
+            print(f"not parked: {mail_id}")
+        unparked_count: int = store.unpark(requested_ids)
+        if unparked_count:
+            print(f"unparked {unparked_count} mail(s); they will be retried on the next run")
+        if unknown_ids:
+            sys.exit(1)
+    finally:
+        store.close()
 
 
 def _command_serve(arguments: argparse.Namespace, settings: Settings) -> None:
@@ -705,8 +708,9 @@ def _dispatch(
         case "approve":
             _command_approve(arguments, settings, parser)
         case "retry":
-            if not arguments.list_ and bool(arguments.mail_ids) == arguments.parked:
-                parser.error("retry needs mail ids, or --parked, or --list")
+            selected_modes: int = sum([bool(arguments.mail_ids), arguments.parked, arguments.list_])
+            if selected_modes != 1:
+                parser.error("retry needs exactly one of: mail ids, --parked, --list")
             _command_retry(arguments, settings)
         case "serve":
             _command_serve(arguments, settings)

@@ -563,9 +563,7 @@ def _execute_run(
             )
             continue
         finally:
-            batch_cost: int = swarm.last_list_cost_cents()
-            ledger.record_spend(run_id, dry_run, batch_cost)
-            summary.list_cost_cents += batch_cost
+            _record_batch_spend(ledger, swarm, run_id, dry_run, summary)
         by_id: dict[str, MailItem] = {mail.id: mail for mail in batch}
         for mail_id in parsed.undecided:
             store.mark_undecided(run_id, mail_id)
@@ -637,6 +635,34 @@ def start_of_local_day(moment: datetime) -> datetime:
         hour=0, minute=0, second=0, microsecond=0, tzinfo=None
     )
     return local_midnight.astimezone()
+
+
+def _record_batch_spend(
+    ledger: Store, swarm: BatchRunner, run_id: str, dry_run: bool, summary: RunSummary
+) -> None:
+    """Record the list cost of the last batch without ever raising.
+
+    A failing cost read or ledger write is logged and swallowed, so it can neither hide the
+    exception of the batch nor fail a run whose batch succeeded. A failing cost read counts
+    as zero, and a cost that was read is still added to the summary.
+
+    Args:
+        ledger: The real store, which holds the spend ledger.
+        swarm: The swarm that ran the batch.
+        run_id: The run that spent the money.
+        dry_run: Whether the run is a dry run.
+        summary: The run summary whose list cost is incremented.
+
+    Returns:
+        None.
+    """
+    batch_cost: int = 0
+    try:
+        batch_cost = swarm.last_list_cost_cents()
+        ledger.record_spend(run_id, dry_run, batch_cost)
+    except Exception:
+        log.exception("could not record spend for run %s", run_id)
+    summary.list_cost_cents += batch_cost
 
 
 def _spent_today_cents(ledger: Store, settings: Settings) -> int:
