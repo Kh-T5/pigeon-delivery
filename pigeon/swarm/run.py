@@ -86,6 +86,14 @@ class ParsedBatch:
 class BatchRunner(Protocol):
     def run_batch(self, mails: list[MailItem]) -> ParsedBatch: ...
 
+    def last_list_cost_cents(self) -> int:
+        """Return the list cost of the most recent `run_batch` call, even if it raised.
+
+        Returns:
+            The cost in cents, or 0 when unknown.
+        """
+        ...
+
 
 def build_batch_message(mails: list[MailItem], today: date) -> str:
     """Build the user message that hands a batch of mails to the swarm.
@@ -187,6 +195,19 @@ class SwarmRunner:
             raise
         finally:
             self._report_cost()
+
+    def last_list_cost_cents(self) -> int:
+        """Return the list cost of the most recent `run_batch` call, even if it raised.
+
+        Returns:
+            The cost in cents, or 0 when no usage was reported or it cannot be parsed.
+        """
+        if self.list_cost_amount is None:
+            return 0
+        try:
+            return int(self.list_cost_amount)
+        except ValueError:
+            return 0
 
     def _report_cost(self) -> None:
         """Emit the list cost of the last session, when the session reported one.

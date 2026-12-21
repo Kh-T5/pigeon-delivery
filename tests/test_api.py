@@ -129,6 +129,25 @@ class FakeReply:
 class FakeSwarm:
     """Placeholder swarm; the pipeline is stubbed in these tests."""
 
+    def __init__(self, cost_cents_per_call: int = 0) -> None:
+        """Init.
+
+        Args:
+            cost_cents_per_call: List cost reported for each call, in cents.
+
+        Returns:
+            None.
+        """
+        self.cost_cents_per_call = cost_cents_per_call
+
+    def last_list_cost_cents(self) -> int:
+        """Return the configured cost of the last call, also after a call that raised.
+
+        Returns:
+            The cost in cents.
+        """
+        return self.cost_cents_per_call
+
 
 @pytest.fixture(autouse=True)
 def run_from_tmp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

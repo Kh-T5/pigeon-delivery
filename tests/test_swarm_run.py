@@ -425,3 +425,50 @@ def test_other_bad_request_is_not_an_account_error() -> None:
     )
     with pytest.raises(anthropic.BadRequestError):
         _runner_failing_on_create(error).run_batch([mail("work:m1")])
+
+
+def test_last_list_cost_after_a_batch() -> None:
+    """The last list cost is the amount of the final usage event.
+
+    Returns:
+        None.
+    """
+    events: list[Any] = [
+        NS(type="session.usage", usage=NS(list_cost=NS(amount="151"))),
+        idle(),
+    ]
+    fake_client: FakeClient = FakeClient([events], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, _ = runner(fake_client)
+    batch_runner.run_batch([mail("work:a")])
+    assert batch_runner.last_list_cost_cents() == 151
+
+
+def test_last_list_cost_is_zero_without_usage() -> None:
+    """Without a usage event the last list cost is zero.
+
+    Returns:
+        None.
+    """
+    fake_client: FakeClient = FakeClient([[idle()]], [[("decisions.json", T0, raw(dec("work:a")))]])
+    batch_runner, _ = runner(fake_client)
+    assert batch_runner.last_list_cost_cents() == 0
+    batch_runner.run_batch([mail("work:a")])
+    assert batch_runner.last_list_cost_cents() == 0
+
+
+def test_last_list_cost_kept_when_batch_raises_account_error() -> None:
+    """The cost reported before an account error stays readable after the raise.
+
+    Returns:
+        None.
+    """
+    events: list[Any] = [
+        NS(type="session.usage", usage=NS(list_cost=NS(amount="40"))),
+        session_error("billing_error", "Your credit balance is too low"),
+        idle("retries_exhausted"),
+    ]
+    fake_client: FakeClient = FakeClient([events], [[]])
+    batch_runner, _ = runner(fake_client)
+    with pytest.raises(SwarmAccountError):
+        batch_runner.run_batch([mail("work:a")])
+    assert batch_runner.last_list_cost_cents() == 40

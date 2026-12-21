@@ -110,6 +110,7 @@ class FakeSwarm:
         skip: Iterable[str] = (),
         fail_on_call: int | None = None,
         account_error_on_call: int | None = None,
+        cost_cents_per_call: int = 0,
     ) -> None:
         """Init.
 
@@ -117,6 +118,7 @@ class FakeSwarm:
             skip: Mail ids the swarm leaves undecided.
             fail_on_call: Number of the call that raises a generic error.
             account_error_on_call: Number of the call that raises an account error.
+            cost_cents_per_call: List cost reported for each call, in cents.
 
         Returns:
             None.
@@ -125,6 +127,15 @@ class FakeSwarm:
         self.calls = []
         self.fail_on_call = fail_on_call
         self.account_error_on_call = account_error_on_call
+        self.cost_cents_per_call = cost_cents_per_call
+
+    def last_list_cost_cents(self) -> int:
+        """Return the configured cost of the last call, also after a call that raised.
+
+        Returns:
+            The cost in cents.
+        """
+        return self.cost_cents_per_call
 
     def run_batch(self, mails: list[MailItem]) -> ParsedBatch:
         """Return the canned decisions of a batch, or raise as configured.
