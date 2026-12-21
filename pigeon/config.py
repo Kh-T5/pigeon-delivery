@@ -41,6 +41,7 @@ class Settings:
         dry_run_keep: Number of newest dry-run snapshots kept; older ones are deleted.
         max_attempts: Failed attempts after which a mail is parked.
         max_attempt_age_days: Days after the first failed attempt after which a mail is parked.
+        daily_spend_cap_usd: Daily list-cost cap in US dollars; 0 or less disables the cap.
     """
 
     db_path: Path = Path("pigeon.db")
@@ -58,6 +59,7 @@ class Settings:
     dry_run_keep: int = 20
     max_attempts: int = 3
     max_attempt_age_days: int = 7
+    daily_spend_cap_usd: float = 5.0
 
     @classmethod
     def from_env(cls) -> Settings:

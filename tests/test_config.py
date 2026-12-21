@@ -61,3 +61,16 @@ def test_attempt_limits_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None
     assert settings.max_attempts == 5
     assert settings.max_attempt_age_days == 2
 
+
+def test_daily_spend_cap_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The daily spend cap defaults to 5.0 dollars and is read from the environment.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    assert Settings().daily_spend_cap_usd == 5.0
+    monkeypatch.setenv("PIGEON_DAILY_SPEND_CAP_USD", "2.5")
+    assert Settings.from_env().daily_spend_cap_usd == 2.5

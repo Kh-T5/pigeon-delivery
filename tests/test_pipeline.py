@@ -21,6 +21,7 @@ from pigeon.pipeline import (
     fill_sent_signals,
     resolve_approval,
     run_pipeline,
+    start_of_local_day,
 )
 from pigeon.providers.base import MailProvider
 from pigeon.store import Approval, RunRecord, Store
@@ -1793,6 +1794,18 @@ def run_unfetched(
     )
 
 
+def spent_today(store: Store) -> int:
+    """Sum the spend recorded in the store since local midnight.
+
+    Args:
+        store: The real store.
+
+    Returns:
+        The spend in cents.
+    """
+    return store.spend_since(start_of_local_day(datetime.now().astimezone()))
+
+
 def test_mail_parked_after_three_undecided_runs(store: Store) -> None:
     """A mail left undecided three times is parked and no longer sent.
 
@@ -1897,3 +1910,120 @@ def test_dry_run_never_parks_in_real_store(store: Store, tmp_path: Path) -> None
     for _ in range(3):
         run_unfetched(store, FakeSwarm(skip={"work:m01"}), settings=settings, dry_run=True)
     assert not store.is_parked("work:m01")
+
+
+def test_run_records_cost_per_batch(store: Store) -> None:
+    """The cost of every batch is added to the summary and the ledger.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    summary: RunSummary = run_unfetched(
+        store, FakeSwarm(cost_cents_per_call=150), settings=Settings(batch_size=6)
+    )
+    assert summary.list_cost_cents == 300
+    assert store.run_list_cost_cents(summary.run_id) == 300
+
+
+def test_cost_recorded_when_batch_raises(store: Store) -> None:
+    """A batch that raises after spending still records its cost.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    summary: RunSummary = run_unfetched(
+        store, FakeSwarm(fail_on_call=1, cost_cents_per_call=80), settings=Settings(batch_size=6)
+    )
+    assert spent_today(store) == 160
+    assert summary.list_cost_cents == 160
+
+
+def test_cap_reached_before_first_batch_sends_nothing(store: Store) -> None:
+    """A spent cap stops the run before any batch, without counting attempts.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    store.record_spend("earlier", False, 500)
+    swarm: FakeSwarm = FakeSwarm()
+    summary: RunSummary = run_unfetched(store, swarm)
+    assert swarm.calls == []
+    assert summary.status == "partial" and summary.spend_cap_reached
+    assert summary.digest.startswith("Daily spend cap reached: $5.00 spent today, cap $5.00.")
+    for _ in range(2):
+        run_unfetched(store, FakeSwarm())
+    assert store.list_parked_mail_ids() == set()
+
+
+def test_cap_stops_between_batches(store: Store) -> None:
+    """The cap is checked before each batch.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fetch: FetchResult = load_fetch()
+    fetch.mails = fetch.mails[:6]
+    swarm: FakeSwarm = FakeSwarm(cost_cents_per_call=300)
+    summary: RunSummary = run_unfetched(store, swarm, fetch=fetch, settings=Settings(batch_size=2))
+    assert len(swarm.calls) == 2
+    assert summary.undecided == 2 and summary.spend_cap_reached
+    assert summary.list_cost_cents == 600
+
+
+def test_cap_disabled_at_zero(store: Store) -> None:
+    """A cap of zero never stops a run.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    store.record_spend("earlier", False, 10_000)
+    swarm: FakeSwarm = FakeSwarm()
+    summary: RunSummary = run_unfetched(store, swarm, settings=Settings(daily_spend_cap_usd=0))
+    assert swarm.calls and not summary.spend_cap_reached
+
+
+def test_dry_run_spend_is_recorded_in_real_store(store: Store, tmp_path: Path) -> None:
+    """A dry run spends real money, so its cost lands in the real ledger.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    run_unfetched(
+        store,
+        FakeSwarm(cost_cents_per_call=120),
+        settings=Settings(dry_run_dir=tmp_path / "dry_runs", batch_size=40),
+        dry_run=True,
+    )
+    assert spent_today(store) == 120
+
+
+def test_start_of_local_day() -> None:
+    """The start of the local day is local midnight of the same date.
+
+    Returns:
+        None.
+    """
+    moment: datetime = datetime(2026, 12, 21, 15, 30).astimezone()
+    start: datetime = start_of_local_day(moment)
+    assert start.tzinfo is not None
+    assert start.replace(tzinfo=None) == datetime(2026, 12, 21)
+    assert start <= moment
