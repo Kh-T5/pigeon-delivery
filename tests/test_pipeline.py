@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -636,6 +637,138 @@ def test_failed_batch_is_marked_undecided_and_run_is_partial(store: Store, tmp_p
     dry_summary: Store = Store(Path(summary.dry_run_store))
     assert dry_summary.latest_run().status == "partial"
     assert dry_summary.get_mail("work:m01") is not None and not dry_summary.is_decided("work:m01")
+
+
+def _break_spend_ledger(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every spend ledger write of the store raise a database error.
+
+    Args:
+        store: The store whose `record_spend` is replaced.
+        monkeypatch: Pytest fixture used to patch the store.
+
+    Returns:
+        None.
+    """
+
+    def failing_record_spend(run_id: str, dry_run: bool, list_cost_cents: int) -> None:
+        """Raise a database error instead of writing the spend.
+
+        Args:
+            run_id: The run that spent the money.
+            dry_run: Whether the run was a dry run.
+            list_cost_cents: List cost of the batch, in cents.
+
+        Returns:
+            None.
+
+        Raises:
+            sqlite3.OperationalError: Always.
+        """
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "record_spend", failing_record_spend)
+
+
+def test_failing_spend_ledger_does_not_fail_a_successful_batch(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ledger write error leaves a successful run complete and still counts the cost.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to patch the store.
+
+    Returns:
+        None.
+    """
+    _break_spend_ledger(store, monkeypatch)
+    swarm: FakeSwarm = FakeSwarm(cost_cents_per_call=7)
+    summary: RunSummary = run_pipeline(
+        settings=Settings(batch_size=6, dry_run_dir=tmp_path / "dry_runs"),
+        fetch=load_fetch(),
+        swarm=swarm,
+        store=store,
+        providers=None,
+        dry_run=True,
+    )
+    dry_summary: Store = Store(Path(summary.dry_run_store))
+    assert summary.processed == 12 and summary.undecided == 0
+    assert summary.list_cost_cents == 7 * len(swarm.calls)
+    assert dry_summary.latest_run().status == "ok"
+    assert dry_summary.is_decided("work:m01")
+
+
+def test_failing_spend_ledger_does_not_hide_the_batch_failure(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ledger write error does not replace the exception of a failed batch.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest fixture used to patch the store.
+
+    Returns:
+        None.
+    """
+    _break_spend_ledger(store, monkeypatch)
+    swarm: FakeSwarm = FakeSwarm(fail_on_call=1, cost_cents_per_call=7)
+    summary: RunSummary = run_pipeline(
+        settings=Settings(batch_size=6, dry_run_dir=tmp_path / "dry_runs"),
+        fetch=load_fetch(),
+        swarm=swarm,
+        store=store,
+        providers=None,
+        dry_run=True,
+    )
+    dry_summary: Store = Store(Path(summary.dry_run_store))
+    assert summary.undecided == 6 and summary.processed == 6
+    assert summary.list_cost_cents == 7 * len(swarm.calls)
+    assert dry_summary.latest_run().status == "partial"
+    assert not dry_summary.is_decided("work:m01")
+
+
+class CostReadFailingSwarm(FakeSwarm):
+    """Swarm fake whose list cost read always raises."""
+
+    def last_list_cost_cents(self) -> int:
+        """Raise instead of reporting the list cost of the last call.
+
+        Returns:
+            Never returns normally.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("cost unavailable")
+
+
+def test_failing_cost_read_counts_as_zero_and_run_completes(
+    store: Store, tmp_path: Path
+) -> None:
+    """A cost read error leaves a successful run complete and counts the batch as free.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    swarm: CostReadFailingSwarm = CostReadFailingSwarm(cost_cents_per_call=7)
+    summary: RunSummary = run_pipeline(
+        settings=Settings(batch_size=6, dry_run_dir=tmp_path / "dry_runs"),
+        fetch=load_fetch(),
+        swarm=swarm,
+        store=store,
+        providers=None,
+        dry_run=True,
+    )
+    dry_summary: Store = Store(Path(summary.dry_run_store))
+    assert summary.processed == 12 and summary.undecided == 0
+    assert summary.list_cost_cents == 0
+    assert dry_summary.latest_run().status == "ok"
 
 
 def _pending(store: Store, mail_id: str, kind: str) -> int:
