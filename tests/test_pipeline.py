@@ -112,7 +112,7 @@ class FakeSwarm:
         account_error_on_call: int | None = None,
         cost_cents_per_call: int = 0,
     ) -> None:
-        """Init.
+        """Create the fake swarm with its canned failures and cost.
 
         Args:
             skip: Mail ids the swarm leaves undecided.
@@ -123,11 +123,11 @@ class FakeSwarm:
         Returns:
             None.
         """
-        self.skip = set(skip)
-        self.calls = []
-        self.fail_on_call = fail_on_call
-        self.account_error_on_call = account_error_on_call
-        self.cost_cents_per_call = cost_cents_per_call
+        self.skip: set[str] = set(skip)
+        self.calls: list[list[str]] = []
+        self.fail_on_call: int | None = fail_on_call
+        self.account_error_on_call: int | None = account_error_on_call
+        self.cost_cents_per_call: int = cost_cents_per_call
 
     def last_list_cost_cents(self) -> int:
         """Return the configured cost of the last call, also after a call that raised.
@@ -1762,3 +1762,138 @@ def test_provider_exception_does_not_block_other_accounts(store: Store) -> None:
     )
     assert store.list_unapplied_decisions() == []
     assert ("label", "home:m09") in healthy_fleet["home"].calls
+
+
+def run_unfetched(
+    store: Store,
+    swarm: FakeSwarm,
+    fetch: FetchResult | None = None,
+    settings: Settings | None = None,
+    dry_run: bool = False,
+) -> RunSummary:
+    """Run the pipeline without providers, on the fixture mails unless told otherwise.
+
+    Args:
+        store: The real store.
+        swarm: The swarm fake.
+        fetch: The fetch result, defaulting to the fixture mails.
+        settings: Runtime settings, defaulting to `Settings()`.
+        dry_run: Whether this is a dry run.
+
+    Returns:
+        The run summary.
+    """
+    return run_pipeline(
+        settings=settings or Settings(),
+        fetch=fetch or load_fetch(),
+        swarm=swarm,
+        store=store,
+        providers=None,
+        dry_run=dry_run,
+    )
+
+
+def test_mail_parked_after_three_undecided_runs(store: Store) -> None:
+    """A mail left undecided three times is parked and no longer sent.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    summaries: list[RunSummary] = [
+        run_unfetched(store, FakeSwarm(skip={"work:m01"})) for _ in range(3)
+    ]
+    assert [summary.parked for summary in summaries] == [0, 0, 1]
+    assert store.is_parked("work:m01")
+    swarm: FakeSwarm = FakeSwarm(skip={"work:m01"})
+    run_unfetched(store, swarm)
+    assert all("work:m01" not in batch for batch in swarm.calls)
+
+
+def test_parked_mail_in_fetch_is_not_sent(store: Store) -> None:
+    """A parked mail that is fetched again is left out of the work list.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    fetch: FetchResult = load_fetch()
+    for mail in fetch.mails:
+        store.upsert_mail(mail)
+    for _ in range(3):
+        store.record_failed_attempt("work:m01", 3, timedelta(days=7), "undecided")
+    swarm: FakeSwarm = FakeSwarm()
+    run_unfetched(store, swarm, fetch=fetch)
+    assert all("work:m01" not in batch for batch in swarm.calls)
+    assert not store.is_decided("work:m01")
+
+
+def test_failing_batch_counts_an_attempt(store: Store) -> None:
+    """Each mail of a batch that raised gets an attempt, and parks after three.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    run_unfetched(store, FakeSwarm(fail_on_call=1))
+    assert not store.is_parked("work:m01")
+    run_unfetched(store, FakeSwarm(fail_on_call=1), fetch=empty_fetch())
+    summary: RunSummary = run_unfetched(store, FakeSwarm(fail_on_call=1), fetch=empty_fetch())
+    assert summary.parked == 12
+    assert store.is_parked("work:m01")
+
+
+def test_account_error_counts_no_attempt(store: Store) -> None:
+    """A swarm account error marks mails undecided without counting an attempt.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    for _ in range(5):
+        run_unfetched(store, FakeSwarm(account_error_on_call=1))
+    assert store.list_parked_mail_ids() == set()
+
+
+def test_decision_clears_attempts(store: Store) -> None:
+    """A decision resets the attempts of the mail.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    for _ in range(2):
+        run_unfetched(store, FakeSwarm(skip={"work:m01"}))
+    run_unfetched(store, FakeSwarm())
+    assert store.is_decided("work:m01")
+    store.db.execute("DELETE FROM decisions WHERE mail_id = ?", ("work:m01",))
+    store.db.commit()
+    for _ in range(2):
+        run_unfetched(store, FakeSwarm(skip={"work:m01"}))
+    assert not store.is_parked("work:m01")
+
+
+def test_dry_run_never_parks_in_real_store(store: Store, tmp_path: Path) -> None:
+    """Dry runs record attempts in their snapshot only.
+
+    Args:
+        store: The store fixture.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    settings: Settings = Settings(dry_run_dir=tmp_path / "dry_runs")
+    for _ in range(3):
+        run_unfetched(store, FakeSwarm(skip={"work:m01"}), settings=settings, dry_run=True)
+    assert not store.is_parked("work:m01")

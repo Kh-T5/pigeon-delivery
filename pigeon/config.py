@@ -39,6 +39,8 @@ class Settings:
         tokens_dir: Directory of per-account Gmail OAuth token files.
         dry_run_dir: Directory holding one SQLite snapshot per dry run.
         dry_run_keep: Number of newest dry-run snapshots kept; older ones are deleted.
+        max_attempts: Failed attempts after which a mail is parked.
+        max_attempt_age_days: Days after the first failed attempt after which a mail is parked.
     """
 
     db_path: Path = Path("pigeon.db")
@@ -54,6 +56,8 @@ class Settings:
     tokens_dir: Path = Path("tokens")
     dry_run_dir: Path = Path("dry_runs")
     dry_run_keep: int = 20
+    max_attempts: int = 3
+    max_attempt_age_days: int = 7
 
     @classmethod
     def from_env(cls) -> Settings:

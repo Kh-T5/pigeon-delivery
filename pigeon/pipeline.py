@@ -6,10 +6,10 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pigeon.config import Settings
@@ -48,6 +48,7 @@ class RunSummary:
         dry_run_store: Path of the per-run dry-run database, empty for live runs.
         status: Final status of the run: `ok`, `partial` or `failed`.
         accounts: Per account in the fetch, `ok` or the reason the account had a problem.
+        parked: Mails this run parked after repeated failures.
     """
 
     run_id: str
@@ -60,6 +61,7 @@ class RunSummary:
     dry_run_store: str = ""
     status: str = ""
     accounts: dict[str, str] = field(default_factory=dict)
+    parked: int = 0
 
 
 @dataclass
@@ -407,8 +409,8 @@ def _plan_and_execute(
     """Upsert the mails, build the work list and run it against one store.
 
     The work list is the mails without a decision, followed by older undecided mails from
-    the store. On a live run the account watermarks are stored after the upserts. A run that
-    raises is recorded as `failed` before the exception propagates.
+    the store. Parked mails are left out. On a live run the account watermarks are stored
+    after the upserts. A run that raises is recorded as `failed` before the exception propagates.
 
     Args:
         fetch: Mails fetched for this run, with the outcome per account.
@@ -429,14 +431,20 @@ def _plan_and_execute(
     if not dry_run:
         for account_id, synced_at in fetch.synced.items():
             store.set_account_synced_at(account_id, synced_at)
-    todo: list[MailItem] = [mail for mail in fetch.mails if not store.is_decided(mail.id)]
+    todo: list[MailItem] = [
+        mail
+        for mail in fetch.mails
+        if not store.is_decided(mail.id) and not store.is_parked(mail.id)
+    ]
     seen: set[str] = {mail.id for mail in todo}
     todo += [
         mail for mail in store.list_undecided_mails(settings.backfill_max) if mail.id not in seen
     ]
     run_id: str = store.start_run(dry_run)
     try:
-        return _execute_run(run_id, todo, fetch, settings, swarm, store, providers, dry_run)
+        return _execute_run(
+            run_id, todo, fetch, settings, swarm, store, providers, dry_run
+        )
     except BaseException as error:
         store.finish_run(run_id, "failed", f"Run failed: {type(error).__name__}: {error}"[:500])
         raise
@@ -465,6 +473,9 @@ def _execute_run(
     Otherwise the run is closed with status `ok` when every batch ran, nothing is undecided
     and every account is fine, else `partial`. When an account has a problem, the digest ends
     with the line `Accounts with problems: <id> (<error>), ...`. Progress is logged per batch.
+
+    Mails the swarm leaves undecided, and mails of a batch that raised, count a failed attempt
+    in `store` and may be parked. A saved decision clears the attempts.
 
     Args:
         run_id: Identifier of the `runs` row opened by `run_pipeline`.
@@ -505,12 +516,15 @@ def _execute_run(
                 store.mark_undecided(run_id, mail.id)
             summary.undecided += len(remaining)
             break
-        except Exception:
+        except Exception as error:
             log.exception("swarm batch failed")
             all_ran = False
             for mail in batch:
                 store.mark_undecided(run_id, mail.id)
             summary.undecided += len(batch)
+            _record_failures(
+                store, [mail.id for mail in batch], describe_error(error), settings, summary
+            )
             log.info(
                 "batch %d/%d finished in %.1fs: 0 decided, %d undecided",
                 index,
@@ -523,10 +537,12 @@ def _execute_run(
         for mail_id in parsed.undecided:
             store.mark_undecided(run_id, mail_id)
         summary.undecided += len(parsed.undecided)
+        _record_failures(store, parsed.undecided, "undecided", settings, summary)
         if parsed.digest:
             digests.append(parsed.digest)
         for decision in parsed.decisions:
             store.save_decision(run_id, decision)
+            store.clear_attempts(decision.mail_id)
             summary.processed += 1
             attempted.add(decision.mail_id)
             applied: bool = _apply_guarded(
@@ -571,6 +587,32 @@ def _execute_run(
     summary.status = status
     store.finish_run(run_id, status, summary.digest)
     return summary
+
+
+def _record_failures(
+    store: Store,
+    mail_ids: Iterable[str],
+    error: str,
+    settings: Settings,
+    summary: RunSummary,
+) -> None:
+    """Count one failed attempt for each mail and count the mails that get parked.
+
+    Args:
+        store: The store holding the attempts.
+        mail_ids: The mails that were not decided.
+        error: Description of the failure.
+        settings: Runtime settings providing `max_attempts` and `max_attempt_age_days`.
+        summary: Run summary whose `parked` counter is updated in place.
+
+    Returns:
+        None.
+    """
+    max_age: timedelta = timedelta(days=settings.max_attempt_age_days)
+    for mail_id in mail_ids:
+        if store.record_failed_attempt(mail_id, settings.max_attempts, max_age, error):
+            summary.parked += 1
+            log.warning("mail %s parked after repeated failures", mail_id)
 
 
 def _prepare_providers(providers: ProviderSet | None, summary: RunSummary) -> ProviderSet:
