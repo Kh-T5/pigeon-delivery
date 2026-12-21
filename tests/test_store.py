@@ -591,3 +591,118 @@ def test_snapshot_of_memory_store_and_existing_path_refused(tmp_path: Path) -> N
     finally:
         snapshot.close()
         memory.close()
+
+
+MAX_AGE: timedelta = timedelta(days=7)
+
+
+def test_third_failed_attempt_parks_the_mail(store: Store) -> None:
+    """The third failed attempt parks the mail and only that call reports it.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    assert not store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    assert not store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    assert not store.is_parked("work:m1")
+    assert store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    assert store.is_parked("work:m1")
+
+
+def test_age_counts_from_first_attempt_not_mail_date(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backfill mail dated long ago is parked by age only after 7 days of attempts.
+
+    Args:
+        store: Fresh store.
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    start: datetime = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    store.upsert_mail(make_mail("work:old", date=start - timedelta(days=25)))
+    monkeypatch.setattr("pigeon.store._now", lambda: start)
+    assert not store.record_failed_attempt("work:old", 3, MAX_AGE, "boom")
+    assert not store.is_parked("work:old")
+    monkeypatch.setattr("pigeon.store._now", lambda: start + MAX_AGE)
+    assert store.record_failed_attempt("work:old", 3, MAX_AGE, "boom")
+    assert store.is_parked("work:old")
+
+
+def test_clear_attempts_resets_the_count(store: Store) -> None:
+    """Clearing attempts restarts the count from zero.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    store.clear_attempts("work:m1")
+    assert not store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    assert not store.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    assert not store.is_parked("work:m1")
+
+
+def test_list_undecided_mails_skips_parked(store: Store) -> None:
+    """Parked mails are left out of the undecided list.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    store.upsert_mail(make_mail("work:a"))
+    store.upsert_mail(make_mail("work:b"))
+    store.record_failed_attempt("work:a", 1, MAX_AGE, "boom")
+    assert [mail.id for mail in store.list_undecided_mails(10)] == ["work:b"]
+
+
+def test_unpark_one_and_all(store: Store) -> None:
+    """Unparking releases the given mails, or every parked mail with None.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    store.record_failed_attempt("work:a", 1, MAX_AGE, "boom")
+    store.record_failed_attempt("work:b", 1, MAX_AGE, "boom")
+    assert store.unpark(["work:a"]) == 1
+    assert not store.is_parked("work:a")
+    assert store.list_parked_mail_ids() == {"work:b"}
+    assert store.unpark(None) == 1
+    assert store.list_parked_mail_ids() == set()
+
+
+def test_existing_v2_database_gains_new_tables(tmp_path: Path) -> None:
+    """A v2 database created before the new tables is kept and extended.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        None.
+    """
+    path: Path = tmp_path / "pigeon.db"
+    first: Store = Store(path)
+    first.upsert_mail(make_mail("work:m1"))
+    first.close()
+    connection: sqlite3.Connection = sqlite3.connect(path)
+    connection.execute("DROP TABLE mail_attempts")
+    connection.commit()
+    connection.close()
+    second: Store = Store(path)
+    assert not list(tmp_path.glob("*.bak"))
+    assert second.get_mail("work:m1") is not None
+    assert not second.record_failed_attempt("work:m1", 3, MAX_AGE, "boom")
+    second.close()

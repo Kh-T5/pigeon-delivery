@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -74,6 +74,13 @@ CREATE TABLE IF NOT EXISTS account_sync (
     synced_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chat_sessions (mail_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mail_attempts (
+    mail_id TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    first_attempt_at TEXT NOT NULL,
+    last_error TEXT NOT NULL DEFAULT '',
+    parked_at TEXT
+);
 """
 
 
@@ -332,7 +339,8 @@ class Store:
         """
         rows: sqlite3.Cursor = self.db.execute(
             "SELECT m.data FROM mails m LEFT JOIN decisions d ON d.mail_id = m.id "
-            "WHERE d.mail_id IS NULL ORDER BY m.date DESC LIMIT ?",
+            "LEFT JOIN mail_attempts a ON a.mail_id = m.id "
+            "WHERE d.mail_id IS NULL AND a.parked_at IS NULL ORDER BY m.date DESC LIMIT ?",
             (limit,),
         )
         return [MailItem.model_validate_json(row["data"]) for row in rows]
@@ -975,3 +983,105 @@ class Store:
         """
         self.db.execute("DELETE FROM chat_sessions WHERE mail_id=?", (mail_id,))
         self.db.commit()
+
+    @_locked
+    def record_failed_attempt(
+        self, mail_id: str, max_attempts: int, max_age: timedelta, error: str
+    ) -> bool:
+        """Count one failed triage attempt and park the mail when it keeps failing.
+
+        The age limit counts from the first attempt, not from the mail date.
+
+        Args:
+            mail_id: The mail id.
+            max_attempts: Attempts after which the mail is parked.
+            max_age: Time since the first attempt after which the mail is parked.
+            error: Description of the failure, truncated to 500 characters.
+
+        Returns:
+            True only when this call parked the mail.
+        """
+        now: datetime = _now()
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT attempts, first_attempt_at, parked_at FROM mail_attempts WHERE mail_id = ?",
+            (mail_id,),
+        ).fetchone()
+        if row is None:
+            attempts: int = 1
+            first_attempt_at: datetime = now
+            already_parked: bool = False
+        else:
+            attempts = row["attempts"] + 1
+            first_attempt_at = datetime.fromisoformat(row["first_attempt_at"])
+            already_parked = row["parked_at"] is not None
+        should_park: bool = attempts >= max_attempts or now - first_attempt_at >= max_age
+        parked_at: str | None = _timestamp(now) if should_park else None
+        self.db.execute(
+            "INSERT INTO mail_attempts (mail_id, attempts, first_attempt_at, last_error, parked_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(mail_id) DO UPDATE SET "
+            "attempts = excluded.attempts, last_error = excluded.last_error, "
+            "parked_at = COALESCE(mail_attempts.parked_at, excluded.parked_at)",
+            (mail_id, attempts, _timestamp(first_attempt_at), error[:500], parked_at),
+        )
+        self.db.commit()
+        return should_park and not already_parked
+
+    @_locked
+    def clear_attempts(self, mail_id: str) -> None:
+        """Forget the attempts of a mail, called when it gets a decision.
+
+        Args:
+            mail_id: The mail id.
+        """
+        self.db.execute("DELETE FROM mail_attempts WHERE mail_id = ?", (mail_id,))
+        self.db.commit()
+
+    @_locked
+    def is_parked(self, mail_id: str) -> bool:
+        """Tell whether a mail is parked.
+
+        Args:
+            mail_id: The mail id.
+
+        Returns:
+            True when the mail is parked.
+        """
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT 1 FROM mail_attempts WHERE mail_id = ? AND parked_at IS NOT NULL",
+            (mail_id,),
+        ).fetchone()
+        return row is not None
+
+    @_locked
+    def list_parked_mail_ids(self) -> set[str]:
+        """List the ids of every parked mail.
+
+        Returns:
+            The parked mail ids.
+        """
+        rows: sqlite3.Cursor = self.db.execute(
+            "SELECT mail_id FROM mail_attempts WHERE parked_at IS NOT NULL"
+        )
+        return {row["mail_id"] for row in rows}
+
+    @_locked
+    def unpark(self, mail_ids: Collection[str] | None) -> int:
+        """Release parked mails so that the next run tries them again.
+
+        Args:
+            mail_ids: The mails to release, or None to release every parked mail.
+
+        Returns:
+            How many parked mails were released.
+        """
+        parked: set[str] = {
+            row["mail_id"]
+            for row in self.db.execute(
+                "SELECT mail_id FROM mail_attempts WHERE parked_at IS NOT NULL"
+            )
+        }
+        targets: set[str] = parked if mail_ids is None else parked & set(mail_ids)
+        for mail_id in targets:
+            self.db.execute("DELETE FROM mail_attempts WHERE mail_id = ?", (mail_id,))
+        self.db.commit()
+        return len(targets)
