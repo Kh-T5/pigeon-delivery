@@ -27,6 +27,7 @@ from pigeon.pipeline import (
     fetch_for_run,
     resolve_approval,
     run_pipeline,
+    start_of_local_day,
 )
 from pigeon.providers.base import MailProvider, ProviderSet
 from pigeon.providers.factory import build_provider, build_providers, close_providers
@@ -111,6 +112,7 @@ class MailOut(BaseModel):
         list_unsubscribe: Parsed List-Unsubscribe data, when present.
         signals: Facts computed from the mailbox.
         decision: The swarm decision, or None when undecided.
+        parked: Whether the mail is parked after repeated failed attempts.
     """
 
     id: str
@@ -128,6 +130,7 @@ class MailOut(BaseModel):
     list_unsubscribe: UnsubscribeInfo | None = None
     signals: Signals
     decision: Decision | None = None
+    parked: bool = False
 
 
 class MailDetailOut(MailOut):
@@ -148,12 +151,20 @@ class DigestOut(BaseModel):
         finished_at: When the run finished, or None.
         digest: Digest text of the run.
         flagged: Today's flagged mails.
+        run_list_cost_cents: List cost of the run, in cents.
+        today_list_cost_cents: List cost recorded since local midnight, in cents.
+        daily_spend_cap_cents: Daily spend cap in cents, 0 when the cap is disabled.
+        parked_count: Number of parked mails.
     """
 
     run_id: str
     finished_at: datetime | None
     digest: str
     flagged: list[MailOut]
+    run_list_cost_cents: int
+    today_list_cost_cents: int
+    daily_spend_cap_cents: int
+    parked_count: int
 
 
 class ApprovalIn(BaseModel):
@@ -238,17 +249,20 @@ class DraftOut(BaseModel):
     account_id: str
 
 
-def _mail_out(mail: MailItem, decision: Decision | None) -> MailOut:
+def _mail_out(mail: MailItem, decision: Decision | None, parked: bool = False) -> MailOut:
     """Convert a mail and its decision to the API shape.
 
     Args:
         mail: The mail.
         decision: Its decision, or None.
+        parked: Whether the mail is parked.
 
     Returns:
         The mail without body and native id.
     """
-    return MailOut(**mail.model_dump(exclude={"body", "native_id"}), decision=decision)
+    return MailOut(
+        **mail.model_dump(exclude={"body", "native_id"}), decision=decision, parked=parked
+    )
 
 
 def create_app(dependencies: Deps) -> FastAPI:
@@ -383,12 +397,21 @@ def create_app(dependencies: Deps) -> FastAPI:
         if run is None:
             raise HTTPException(404, "no run yet")
         since: datetime = dependencies.now() - timedelta(hours=max(dependencies.settings.lookback_hours, 24))
+        parked_ids: set[str] = store.list_parked_mail_ids()
         flagged: list[MailOut] = [
-            _mail_out(mail, decision)
+            _mail_out(mail, decision, mail.id in parked_ids)
             for mail, decision in store.list_mails(flagged=True, since=since, account_ids=account)
         ]
+        cap_usd: float = dependencies.settings.daily_spend_cap_usd
         return DigestOut(
-            run_id=run.id, finished_at=run.finished_at, digest=run.digest, flagged=flagged
+            run_id=run.id,
+            finished_at=run.finished_at,
+            digest=run.digest,
+            flagged=flagged,
+            run_list_cost_cents=store.run_list_cost_cents(run.id),
+            today_list_cost_cents=store.spend_since(start_of_local_day(dependencies.now())),
+            daily_spend_cap_cents=round(cap_usd * 100) if cap_usd > 0 else 0,
+            parked_count=len(parked_ids),
         )
 
     @app.get("/mails", response_model=list[MailOut])
@@ -396,6 +419,7 @@ def create_app(dependencies: Deps) -> FastAPI:
         flagged: bool | None = None,
         category: Category | None = None,
         account: Annotated[list[str] | None, Query()] = None,
+        parked: bool | None = None,
     ) -> list[MailOut]:
         """List mails, optionally filtered.
 
@@ -403,16 +427,21 @@ def create_app(dependencies: Deps) -> FastAPI:
             flagged: Keep only flagged (or only unflagged) mails.
             category: Keep only mails of this category.
             account: Repeatable account ids; an unknown id matches nothing.
+            parked: Keep only parked (or only unparked) mails.
 
         Returns:
             The matching mails with their decisions.
         """
-        return [
-            _mail_out(mail, decision)
+        parked_ids: set[str] = store.list_parked_mail_ids()
+        mails: list[MailOut] = [
+            _mail_out(mail, decision, mail.id in parked_ids)
             for mail, decision in store.list_mails(
                 flagged=flagged, category=category, account_ids=account
             )
         ]
+        if parked is None:
+            return mails
+        return [mail for mail in mails if mail.parked == parked]
 
     @app.get("/mails/{mail_id}", response_model=MailDetailOut)
     def get_mail(mail_id: str) -> MailDetailOut:

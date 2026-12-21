@@ -42,3 +42,35 @@ def test_settings_no_longer_has_token_path_or_user_email() -> None:
     settings: Settings = Settings()
     assert not hasattr(settings, "token_path")
     assert not hasattr(settings, "user_email")
+
+
+def test_attempt_limits_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The attempt limits default to 3 attempts and 7 days, and are read from the environment.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    assert Settings().max_attempts == 3
+    assert Settings().max_attempt_age_days == 7
+    monkeypatch.setenv("PIGEON_MAX_ATTEMPTS", "5")
+    monkeypatch.setenv("PIGEON_MAX_ATTEMPT_AGE_DAYS", "2")
+    settings: Settings = Settings.from_env()
+    assert settings.max_attempts == 5
+    assert settings.max_attempt_age_days == 2
+
+
+def test_daily_spend_cap_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The daily spend cap defaults to 5.0 dollars and is read from the environment.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    assert Settings().daily_spend_cap_usd == 5.0
+    monkeypatch.setenv("PIGEON_DAILY_SPEND_CAP_USD", "2.5")
+    assert Settings.from_env().daily_spend_cap_usd == 2.5

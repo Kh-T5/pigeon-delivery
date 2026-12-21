@@ -115,6 +115,12 @@ def _parser() -> argparse.ArgumentParser:
     decision_group: Any = approve_parser.add_mutually_exclusive_group()
     decision_group.add_argument("--yes", action="store_true")
     decision_group.add_argument("--no", action="store_true")
+    retry_parser: argparse.ArgumentParser = subparsers.add_parser(
+        "retry", help="put parked mails back in the triage queue"
+    )
+    retry_parser.add_argument("mail_ids", nargs="*", metavar="mail_id")
+    retry_parser.add_argument("--parked", action="store_true", help="retry every parked mail")
+    retry_parser.add_argument("--list", action="store_true", dest="list_", help="list parked mails")
     serve_parser: argparse.ArgumentParser = subparsers.add_parser(
         "serve", help="start the API server"
     )
@@ -425,6 +431,11 @@ def _print_summary(summary: RunSummary) -> None:
         f"approvals_added={summary.approvals_added} undecided={summary.undecided} "
         f"status={summary.status}"
     )
+    print(f"list cost ${summary.list_cost_cents / 100:.2f}")
+    if summary.parked > 0:
+        print(f"parked {summary.parked}")
+    if summary.spend_cap_reached:
+        print("daily spend cap reached")
     if summary.dry_run_store:
         print(f"dry-run store: {summary.dry_run_store}")
     if summary.digest:
@@ -588,6 +599,41 @@ def _command_approve(
     print(f"approval {result.id}: {result.status}")
 
 
+def _command_retry(arguments: argparse.Namespace, settings: Settings) -> None:
+    """List the parked mails, or unpark some so the next run triages them again.
+
+    Args:
+        arguments: Parsed arguments (`list_`, `parked`, `mail_ids`).
+        settings: Runtime settings.
+
+    Returns:
+        None.
+
+    Raises:
+        SystemExit: With code 1 when a given id is not parked.
+    """
+    store: Store = Store(settings.db_path)
+    parked_ids: set[str] = store.list_parked_mail_ids()
+    if arguments.list_:
+        for parked_id in sorted(parked_ids):
+            print(parked_id)
+        return
+    if arguments.parked and not parked_ids:
+        print("no parked mail")
+        return
+    requested_ids: list[str] | None = None if arguments.parked else list(arguments.mail_ids)
+    unknown_ids: list[str] = [
+        mail_id for mail_id in (requested_ids or []) if mail_id not in parked_ids
+    ]
+    for mail_id in unknown_ids:
+        print(f"not parked: {mail_id}")
+    unparked_count: int = store.unpark(requested_ids)
+    if unparked_count:
+        print(f"unparked {unparked_count} mail(s); they will be retried on the next run")
+    if unknown_ids:
+        sys.exit(1)
+
+
 def _command_serve(arguments: argparse.Namespace, settings: Settings) -> None:
     """Start the API server on localhost.
 
@@ -658,6 +704,10 @@ def _dispatch(
             _command_run(arguments, settings)
         case "approve":
             _command_approve(arguments, settings, parser)
+        case "retry":
+            if not arguments.list_ and bool(arguments.mail_ids) == arguments.parked:
+                parser.error("retry needs mail ids, or --parked, or --list")
+            _command_retry(arguments, settings)
         case "serve":
             _command_serve(arguments, settings)
 

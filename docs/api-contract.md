@@ -39,9 +39,12 @@ Conventions:
     "user_has_sent_to_sender": false, "user_in_to": true, "thread_started_by_user": false,
     "has_list_unsubscribe": true, "one_click": true, "sent_unchecked_accounts": []
   },
-  "decision": { "...": "Decision, or null" }
+  "decision": { "...": "Decision, or null" },
+  "parked": false
 }
 ```
+
+`parked` is `true` when the mail failed triage repeatedly (3 attempts, or 7 days after the first attempt) and the pipeline no longer sends it to the swarm.
 
 `MailDetailOut` is `MailOut` plus `"body": "full text"`.
 
@@ -90,15 +93,21 @@ The digest of the latest run that has finished (a run still in progress is skipp
   "run_id": "9f1c...e2",
   "finished_at": "2026-12-09T07:03:41Z",
   "digest": "# Today\n- Ann needs a budget answer...",
-  "flagged": [ { "...": "MailOut" } ]
+  "flagged": [ { "...": "MailOut" } ],
+  "run_list_cost_cents": 42,
+  "today_list_cost_cents": 130,
+  "daily_spend_cap_cents": 500,
+  "parked_count": 1
 }
 ```
 
+`run_list_cost_cents` is the list cost of that run, `today_list_cost_cents` the list cost recorded since local midnight (dry runs included), `daily_spend_cap_cents` the daily cap (`0` when disabled) and `parked_count` the number of parked mails.
+
 Errors: `404` no finished run yet.
 
-### GET /mails?flagged=&category=&account=
+### GET /mails?flagged=&category=&account=&parked=
 
-All query parameters are optional. `flagged` is `true` or `false`; `category` is one of the categories above. Decided mails come first by priority descending, then undecided mails, newest first. Response: `[MailOut]`. Errors: `422` for an invalid `flagged` or `category`.
+All query parameters are optional. `flagged` is `true` or `false`; `category` is one of the categories above; `parked` is `true` or `false` and keeps only parked or only unparked mails. Decided mails come first by priority descending, then undecided mails, newest first. Response: `[MailOut]`. Errors: `422` for an invalid `flagged` or `category`.
 
 ### GET /mails/{id}
 
@@ -159,11 +168,14 @@ A dry run never changes the server state. It takes no Gmail actions, and its mai
   "run_id": "9f1c...e2", "processed": 38, "flagged": 5, "auto_unsubscribed": 2,
   "approvals_added": 4, "undecided": 0, "digest": "# Today\n...",
   "dry_run_store": "dry_runs/20261210T093000Z-1a2b3c4d.db", "status": "ok",
+  "parked": 0, "list_cost_cents": 42, "spend_cap_reached": false,
   "accounts": {"work": "ok", "home": "AuthRequired: token expired"}
 }
 ```
 
 `status` is the run's final status: `ok` (every batch ran, nothing undecided), `partial` (some mails left undecided, retried next run) or `failed` (the run was stopped, for example by an Anthropic credit, authentication or permission error; `digest` then starts with `Run stopped:`).
+
+`parked` is the number of mails parked during the run, `list_cost_cents` the list cost of the run in cents and `spend_cap_reached` is `true` when the run stopped before finishing because the day's spend reached the daily cap; the run is then `partial` and the remaining mails are retried by a later run.
 
 `accounts` maps each account id to `ok` or the reason it had a problem (for example a failed login). A run fetches all accounts in parallel; one failing account makes the run `partial` and never blocks the others.
 

@@ -1,7 +1,7 @@
 """Tests for the local HTTP API."""
 
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -128,6 +128,25 @@ class FakeReply:
 
 class FakeSwarm:
     """Placeholder swarm; the pipeline is stubbed in these tests."""
+
+    def __init__(self, cost_cents_per_call: int = 0) -> None:
+        """Create the placeholder swarm with a fixed reported cost.
+
+        Args:
+            cost_cents_per_call: List cost reported for each call, in cents.
+
+        Returns:
+            None.
+        """
+        self.cost_cents_per_call: int = cost_cents_per_call
+
+    def last_list_cost_cents(self) -> int:
+        """Return the configured cost of the last call, also after a call that raised.
+
+        Returns:
+            The cost in cents.
+        """
+        return self.cost_cents_per_call
 
 
 @pytest.fixture(autouse=True)
@@ -1270,3 +1289,101 @@ def test_approve_for_unregistered_account_with_real_deps_is_503(
     assert batch.json()[0]["ok"] is False
     assert "home" in batch.json()[0]["error"]
     assert client.get("/approvals").json()[0]["status"] == "pending"
+
+
+def park_mail(store: Store, mail_id: str) -> None:
+    """Park a mail by recording a failed attempt that reaches the attempt limit.
+
+    Args:
+        store: The store the mail is parked in.
+        mail_id: Id of the mail to park.
+
+    Returns:
+        None.
+    """
+    parked: bool = store.record_failed_attempt(mail_id, 1, timedelta(days=7), "boom")
+    assert parked
+
+
+def test_mail_out_marks_parked_mails(client: TestClient, store: Store) -> None:
+    """Only the parked mail reports `parked: true`.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    seed(store)
+    park_mail(store, "work:m3")
+    flags: dict[str, bool] = {mail["id"]: mail["parked"] for mail in client.get("/mails").json()}
+    assert flags == {"work:m1": False, "work:m2": False, "work:m3": True, "work:m4": False}
+
+
+def test_mails_filter_parked(client: TestClient, store: Store) -> None:
+    """The `parked` query keeps only parked or only unparked mails.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    seed(store)
+    park_mail(store, "work:m3")
+    parked_ids: list[str] = [mail["id"] for mail in client.get("/mails?parked=true").json()]
+    other_ids: list[str] = [mail["id"] for mail in client.get("/mails?parked=false").json()]
+    assert parked_ids == ["work:m3"]
+    assert sorted(other_ids) == ["work:m1", "work:m2", "work:m4"]
+
+
+def test_digest_reports_costs_and_parked(client: TestClient, store: Store) -> None:
+    """The digest carries the run cost, today's cost, the cap and the parked count.
+
+    Args:
+        client: The API test client.
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    run: str = seed(store)
+    store.record_spend(run, False, 150)
+    park_mail(store, "work:m3")
+    body: dict[str, Any] = client.get("/digest/today").json()
+    assert body["run_list_cost_cents"] == 150
+    assert body["today_list_cost_cents"] == 150
+    assert body["daily_spend_cap_cents"] == 500
+    assert body["parked_count"] == 1
+
+
+def test_digest_cap_is_zero_when_disabled(store: Store) -> None:
+    """A spend cap of zero or less is reported as 0.
+
+    Args:
+        store: The store fixture.
+
+    Returns:
+        None.
+    """
+    seed(store)
+    dependencies: Deps = make_deps(store, settings=Settings(daily_spend_cap_usd=0))
+    body: dict[str, Any] = TestClient(create_app(dependencies)).get("/digest/today").json()
+    assert body["daily_spend_cap_cents"] == 0
+
+
+def test_post_runs_returns_cost_fields(client: TestClient) -> None:
+    """The run response includes the parked count, list cost and cap flag.
+
+    Args:
+        client: The API test client.
+
+    Returns:
+        None.
+    """
+    body: dict[str, Any] = client.post("/runs", json={"dry_run": True}).json()
+    assert body["list_cost_cents"] == 0
+    assert body["parked"] == 0
+    assert body["spend_cap_reached"] is False

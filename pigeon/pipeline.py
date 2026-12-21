@@ -6,10 +6,10 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pigeon.config import Settings
@@ -48,6 +48,9 @@ class RunSummary:
         dry_run_store: Path of the per-run dry-run database, empty for live runs.
         status: Final status of the run: `ok`, `partial` or `failed`.
         accounts: Per account in the fetch, `ok` or the reason the account had a problem.
+        parked: Mails this run parked after repeated failures.
+        list_cost_cents: List cost of the batches of this run, in cents.
+        spend_cap_reached: True when the daily spend cap stopped the run.
     """
 
     run_id: str
@@ -60,6 +63,9 @@ class RunSummary:
     dry_run_store: str = ""
     status: str = ""
     accounts: dict[str, str] = field(default_factory=dict)
+    parked: int = 0
+    list_cost_cents: int = 0
+    spend_cap_reached: bool = False
 
 
 @dataclass
@@ -313,12 +319,14 @@ def run_pipeline(
     if store.has_running_run():
         raise RunInProgress()
     if not dry_run:
-        return _plan_and_execute(fetch, settings, swarm, store, providers, dry_run=False)
+        return _plan_and_execute(
+            fetch, settings, swarm, store, providers, dry_run=False, ledger=store
+        )
     path: Path = dry_run_path(settings)
     dry_store: Store = create_dry_run_store(store, path)
     try:
         summary: RunSummary = _plan_and_execute(
-            fetch, settings, swarm, dry_store, providers, dry_run=True
+            fetch, settings, swarm, dry_store, providers, dry_run=True, ledger=store
         )
     finally:
         dry_store.close()
@@ -403,12 +411,14 @@ def _plan_and_execute(
     store: Store,
     providers: ProviderSet | None,
     dry_run: bool,
+    *,
+    ledger: Store,
 ) -> RunSummary:
     """Upsert the mails, build the work list and run it against one store.
 
     The work list is the mails without a decision, followed by older undecided mails from
-    the store. On a live run the account watermarks are stored after the upserts. A run that
-    raises is recorded as `failed` before the exception propagates.
+    the store. Parked mails are left out. On a live run the account watermarks are stored
+    after the upserts. A run that raises is recorded as `failed` before the exception propagates.
 
     Args:
         fetch: Mails fetched for this run, with the outcome per account.
@@ -417,6 +427,7 @@ def _plan_and_execute(
         store: The store to write to: the real store, or a dry-run snapshot.
         providers: Providers by account id, or None when nothing may touch a mailbox.
         dry_run: When true, no mailbox action is taken.
+        ledger: The real store, which holds the spend ledger even on a dry run.
 
     Returns:
         The `RunSummary` of the completed run.
@@ -429,14 +440,20 @@ def _plan_and_execute(
     if not dry_run:
         for account_id, synced_at in fetch.synced.items():
             store.set_account_synced_at(account_id, synced_at)
-    todo: list[MailItem] = [mail for mail in fetch.mails if not store.is_decided(mail.id)]
+    todo: list[MailItem] = [
+        mail
+        for mail in fetch.mails
+        if not store.is_decided(mail.id) and not store.is_parked(mail.id)
+    ]
     seen: set[str] = {mail.id for mail in todo}
     todo += [
         mail for mail in store.list_undecided_mails(settings.backfill_max) if mail.id not in seen
     ]
     run_id: str = store.start_run(dry_run)
     try:
-        return _execute_run(run_id, todo, fetch, settings, swarm, store, providers, dry_run)
+        return _execute_run(
+            run_id, todo, fetch, settings, swarm, store, providers, dry_run, ledger=ledger
+        )
     except BaseException as error:
         store.finish_run(run_id, "failed", f"Run failed: {type(error).__name__}: {error}"[:500])
         raise
@@ -451,6 +468,8 @@ def _execute_run(
     store: Store,
     providers: ProviderSet | None,
     dry_run: bool,
+    *,
+    ledger: Store,
 ) -> RunSummary:
     """Decide the work list batch by batch, apply the decisions and close the run.
 
@@ -466,6 +485,13 @@ def _execute_run(
     and every account is fine, else `partial`. When an account has a problem, the digest ends
     with the line `Accounts with problems: <id> (<error>), ...`. Progress is logged per batch.
 
+    Mails the swarm leaves undecided, and mails of a batch that raised, count a failed attempt
+    in `store` and may be parked. A saved decision clears the attempts. Before each batch the
+    spend of the local day in `ledger` is compared with the daily cap. At the cap, the
+    remaining mails are marked undecided without an attempt, no further batch is sent, the
+    run is `partial` and the digest starts with the cap notice. After each batch, even one
+    that raised, its list cost is recorded in `ledger` and added to the summary.
+
     Args:
         run_id: Identifier of the `runs` row opened by `run_pipeline`.
         todo: Mails to decide, in the order they should be sent to the swarm.
@@ -475,6 +501,7 @@ def _execute_run(
         store: Persistence layer.
         providers: Providers by account id, or None when nothing may touch a mailbox.
         dry_run: When true, `_apply` only logs the planned actions.
+        ledger: The real store, which holds the spend ledger even on a dry run.
 
     Returns:
         The `RunSummary` of the run, with the digest already stored on the run.
@@ -489,9 +516,22 @@ def _execute_run(
     digests: list[str] = []
     all_ran: bool = True
     stop_message: str | None = None
+    cap_message: str | None = None
     size: int = settings.batch_size
     total_batches: int = math.ceil(len(todo) / size)
     for index, start in enumerate(range(0, len(todo), size), start=1):
+        spent_cents: int = _spent_today_cents(ledger, settings)
+        if _cap_reached(spent_cents, settings):
+            cap_message = (
+                f"Daily spend cap reached: ${spent_cents / 100:.2f} spent today, "
+                f"cap ${settings.daily_spend_cap_usd:.2f}."
+            )
+            log.warning(cap_message)
+            for mail in todo[start:]:
+                store.mark_undecided(run_id, mail.id)
+            summary.undecided += len(todo) - start
+            summary.spend_cap_reached = True
+            break
         batch: list[MailItem] = todo[start : start + size]
         log.info("batch %d/%d started (%d mails)", index, total_batches, len(batch))
         started: float = time.monotonic()
@@ -505,12 +545,15 @@ def _execute_run(
                 store.mark_undecided(run_id, mail.id)
             summary.undecided += len(remaining)
             break
-        except Exception:
+        except Exception as error:
             log.exception("swarm batch failed")
             all_ran = False
             for mail in batch:
                 store.mark_undecided(run_id, mail.id)
             summary.undecided += len(batch)
+            _record_failures(
+                store, [mail.id for mail in batch], describe_error(error), settings, summary
+            )
             log.info(
                 "batch %d/%d finished in %.1fs: 0 decided, %d undecided",
                 index,
@@ -519,14 +562,20 @@ def _execute_run(
                 len(batch),
             )
             continue
+        finally:
+            batch_cost: int = swarm.last_list_cost_cents()
+            ledger.record_spend(run_id, dry_run, batch_cost)
+            summary.list_cost_cents += batch_cost
         by_id: dict[str, MailItem] = {mail.id: mail for mail in batch}
         for mail_id in parsed.undecided:
             store.mark_undecided(run_id, mail_id)
         summary.undecided += len(parsed.undecided)
+        _record_failures(store, parsed.undecided, "undecided", settings, summary)
         if parsed.digest:
             digests.append(parsed.digest)
         for decision in parsed.decisions:
             store.save_decision(run_id, decision)
+            store.clear_attempts(decision.mail_id)
             summary.processed += 1
             attempted.add(decision.mail_id)
             applied: bool = _apply_guarded(
@@ -552,6 +601,8 @@ def _execute_run(
 
     if stop_message is not None:
         digests.insert(0, f"Run stopped: {stop_message}")
+    if cap_message is not None:
+        digests.insert(0, cap_message)
     summary.digest = "\n\n".join(digests) if todo else NO_NEW_MAIL
     problems: dict[str, str] = {
         account_id: outcome for account_id, outcome in summary.accounts.items() if outcome != "ok"
@@ -571,6 +622,77 @@ def _execute_run(
     summary.status = status
     store.finish_run(run_id, status, summary.digest)
     return summary
+
+
+def start_of_local_day(moment: datetime) -> datetime:
+    """Return local midnight of the local date of a moment.
+
+    Args:
+        moment: A timezone-aware moment.
+
+    Returns:
+        Midnight of that local calendar day, timezone-aware.
+    """
+    local_midnight: datetime = moment.astimezone().replace(
+        hour=0, minute=0, second=0, microsecond=0, tzinfo=None
+    )
+    return local_midnight.astimezone()
+
+
+def _spent_today_cents(ledger: Store, settings: Settings) -> int:
+    """Read the spend of the local day, or 0 when the cap is disabled.
+
+    Args:
+        ledger: The real store holding the spend ledger.
+        settings: Runtime settings providing `daily_spend_cap_usd`.
+
+    Returns:
+        The list cost recorded since local midnight, in cents.
+    """
+    if settings.daily_spend_cap_usd <= 0:
+        return 0
+    return ledger.spend_since(start_of_local_day(datetime.now().astimezone()))
+
+
+def _cap_reached(spent_cents: int, settings: Settings) -> bool:
+    """Tell whether the spend of today reaches the daily cap.
+
+    Args:
+        spent_cents: The spend of the local day, in cents.
+        settings: Runtime settings providing `daily_spend_cap_usd`.
+
+    Returns:
+        True when the cap is enabled and the spend is at or above it.
+    """
+    return settings.daily_spend_cap_usd > 0 and spent_cents >= round(
+        settings.daily_spend_cap_usd * 100
+    )
+
+
+def _record_failures(
+    store: Store,
+    mail_ids: Iterable[str],
+    error: str,
+    settings: Settings,
+    summary: RunSummary,
+) -> None:
+    """Count one failed attempt for each mail and count the mails that get parked.
+
+    Args:
+        store: The store holding the attempts.
+        mail_ids: The mails that were not decided.
+        error: Description of the failure.
+        settings: Runtime settings providing `max_attempts` and `max_attempt_age_days`.
+        summary: Run summary whose `parked` counter is updated in place.
+
+    Returns:
+        None.
+    """
+    max_age: timedelta = timedelta(days=settings.max_attempt_age_days)
+    for mail_id in mail_ids:
+        if store.record_failed_attempt(mail_id, settings.max_attempts, max_age, error):
+            summary.parked += 1
+            log.warning("mail %s parked after repeated failures", mail_id)
 
 
 def _prepare_providers(providers: ProviderSet | None, summary: RunSummary) -> ProviderSet:
