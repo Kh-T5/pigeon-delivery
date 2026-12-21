@@ -1,5 +1,6 @@
 """Tests for the command line: account management and helpers, with no mailbox access."""
 
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -679,6 +680,59 @@ def test_retry_requires_ids_or_parked(environment: Settings) -> None:
     with pytest.raises(SystemExit) as raised:
         cli.main(["retry"])
     assert raised.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "extra_arguments",
+    [["--list", "x"], ["--list", "--parked"], ["--parked", "x"]],
+)
+def test_retry_modes_are_mutually_exclusive(
+    environment: Settings, extra_arguments: list[str]
+) -> None:
+    """Combining mail ids, `--parked` and `--list` is a usage error.
+
+    Args:
+        environment: Settings pointing at the temporary directory.
+        extra_arguments: The conflicting arguments given to `retry`.
+
+    Returns:
+        None.
+    """
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["retry", *extra_arguments])
+    assert raised.value.code == 2
+
+
+def test_retry_closes_the_store(monkeypatch: pytest.MonkeyPatch, environment: Settings) -> None:
+    """`pigeon retry` closes its store, also when it exits with code 1.
+
+    Args:
+        monkeypatch: Pytest fixture used to record the close calls.
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    close_calls: list[bool] = []
+    original_close: Callable[[Store], None] = Store.close
+
+    def recording_close(self: Store) -> None:
+        """Record the call, then close the store.
+
+        Args:
+            self: The store being closed.
+
+        Returns:
+            None.
+        """
+        close_calls.append(True)
+        original_close(self)
+
+    monkeypatch.setattr(Store, "close", recording_close)
+    cli.main(["retry", "--list"])
+    with pytest.raises(SystemExit):
+        cli.main(["retry", "x"])
+    assert len(close_calls) == 2
 
 
 def test_print_summary_shows_cost(capsys: pytest.CaptureFixture[str]) -> None:
