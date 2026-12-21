@@ -684,6 +684,24 @@ def test_unpark_one_and_all(store: Store) -> None:
     assert store.list_parked_mail_ids() == set()
 
 
+def test_unpark_leaves_unparked_mails_and_ignores_empty_collection(store: Store) -> None:
+    """Unparking never touches unparked attempts and an empty collection is a no-op.
+
+    Args:
+        store: Fresh store.
+
+    Returns:
+        None.
+    """
+    store.record_failed_attempt("work:a", 1, MAX_AGE, "boom")
+    store.record_failed_attempt("work:b", 5, MAX_AGE, "boom")
+    assert store.unpark([]) == 0
+    assert store.list_parked_mail_ids() == {"work:a"}
+    assert store.unpark(["work:b"]) == 0
+    assert store.unpark(["work:missing"]) == 0
+    assert store.list_parked_mail_ids() == {"work:a"}
+
+
 def test_existing_v2_database_gains_new_tables(tmp_path: Path) -> None:
     """A v2 database created before the new tables is kept and extended.
 

@@ -1082,17 +1082,17 @@ class Store:
         Returns:
             How many parked mails were released.
         """
-        parked: set[str] = {
-            row["mail_id"]
-            for row in self.db.execute(
-                "SELECT mail_id FROM mail_attempts WHERE parked_at IS NOT NULL"
-            )
-        }
-        targets: set[str] = parked if mail_ids is None else parked & set(mail_ids)
-        for mail_id in targets:
-            self.db.execute("DELETE FROM mail_attempts WHERE mail_id = ?", (mail_id,))
+        statement: str = "DELETE FROM mail_attempts WHERE parked_at IS NOT NULL"
+        parameters: tuple[str, ...] = ()
+        if mail_ids is not None:
+            parameters = tuple(mail_ids)
+            if not parameters:
+                return 0
+            placeholders: str = ", ".join("?" for _ in parameters)
+            statement += f" AND mail_id IN ({placeholders})"
+        cursor: sqlite3.Cursor = self.db.execute(statement, parameters)
         self.db.commit()
-        return len(targets)
+        return cursor.rowcount
 
     @_locked
     def record_spend(self, run_id: str, dry_run: bool, list_cost_cents: int) -> None:
