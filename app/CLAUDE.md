@@ -8,7 +8,7 @@ Owned by the UI engineer. Before you make a non-trivial change here, check with 
 - Swift 6.0 language mode (strict concurrency), macOS 15.0 deployment target.
 - `app/project.yml` is the **XcodeGen** spec: `cd app && xcodegen` generates `Pigeon.xcodeproj`, which is gitignored and never committed. Edit `project.yml`, not the project file.
 - Package tests: `cd app/PigeonKit && swift test` (Swift Testing: `@Test`, `#expect`, `#require`).
-- App build: `cd app && xcodegen && xcodebuild -scheme Pigeon -destination 'platform=macOS' build`.
+- App build: `cd app && xcodegen && xcodebuild -scheme Pigeon -destination 'platform=macOS' build`. Without a "Mac Development" certificate for the project's team, add `CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=""` for an unsigned check build (`scripts/check.sh --app` does this).
 
 ## Structure
 
