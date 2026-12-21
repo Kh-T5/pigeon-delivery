@@ -1,5 +1,6 @@
 """Tests for the command line: account management and helpers, with no mailbox access."""
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -558,3 +559,141 @@ def test_cli_approve_closes_its_provider(
     approval_id: int = store.add_approval("work:m1", "delete", ["ad"])
     cli.main(["approve", str(approval_id), "--yes"])
     assert provider.closed == 1
+
+
+def park_mail(store: Store, mail_id: str) -> None:
+    """Store a mail and fail its triage three times so it gets parked.
+
+    Args:
+        store: The store to fill.
+        mail_id: Id of the mail to park.
+
+    Returns:
+        None.
+    """
+    store.upsert_mail(make_mail(mail_id))
+    for _ in range(3):
+        store.record_failed_attempt(mail_id, 3, timedelta(days=7), "boom")
+
+
+def test_retry_unparks_one_mail(capsys: pytest.CaptureFixture[str], environment: Settings) -> None:
+    """`pigeon retry <id>` unparks that mail and says it will be retried.
+
+    Args:
+        capsys: Pytest fixture capturing the output.
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    store: Store = Store(environment.db_path)
+    park_mail(store, "work:m1")
+    cli.main(["retry", "work:m1"])
+    assert "unparked 1 mail(s); they will be retried on the next run" in capsys.readouterr().out
+    assert store.is_parked("work:m1") is False
+
+
+def test_retry_unknown_id_exits_1(
+    capsys: pytest.CaptureFixture[str], environment: Settings
+) -> None:
+    """An id that is not parked is reported and the command exits 1.
+
+    Args:
+        capsys: Pytest fixture capturing the output.
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["retry", "x"])
+    assert raised.value.code == 1
+    assert "not parked: x" in capsys.readouterr().out
+
+
+def test_retry_parked_unparks_all(
+    capsys: pytest.CaptureFixture[str], environment: Settings
+) -> None:
+    """`pigeon retry --parked` unparks every parked mail.
+
+    Args:
+        capsys: Pytest fixture capturing the output.
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    store: Store = Store(environment.db_path)
+    park_mail(store, "work:m1")
+    park_mail(store, "work:m2")
+    cli.main(["retry", "--parked"])
+    assert "unparked 2 mail(s)" in capsys.readouterr().out
+    assert store.list_parked_mail_ids() == set()
+
+
+def test_retry_parked_with_nothing_parked(
+    capsys: pytest.CaptureFixture[str], environment: Settings
+) -> None:
+    """`pigeon retry --parked` with no parked mail says so and exits 0.
+
+    Args:
+        capsys: Pytest fixture capturing the output.
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    cli.main(["retry", "--parked"])
+    assert "no parked mail" in capsys.readouterr().out
+
+
+def test_retry_list_prints_parked_ids(
+    capsys: pytest.CaptureFixture[str], environment: Settings
+) -> None:
+    """`pigeon retry --list` prints the parked ids, one per line, and unparks nothing.
+
+    Args:
+        capsys: Pytest fixture capturing the output.
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    store: Store = Store(environment.db_path)
+    park_mail(store, "work:m2")
+    park_mail(store, "work:m1")
+    cli.main(["retry", "--list"])
+    assert capsys.readouterr().out.splitlines() == ["work:m1", "work:m2"]
+    assert store.is_parked("work:m1") is True
+
+
+def test_retry_requires_ids_or_parked(environment: Settings) -> None:
+    """`pigeon retry` without ids and without `--parked` is a usage error.
+
+    Args:
+        environment: Settings pointing at the temporary directory.
+
+    Returns:
+        None.
+    """
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["retry"])
+    assert raised.value.code == 2
+
+
+def test_print_summary_shows_cost(capsys: pytest.CaptureFixture[str]) -> None:
+    """The run summary shows the list cost, the parked count and the reached cap.
+
+    Args:
+        capsys: Pytest fixture capturing the output.
+
+    Returns:
+        None.
+    """
+    cli._print_summary(
+        RunSummary(run_id="r", list_cost_cents=151, parked=2, spend_cap_reached=True)
+    )
+    output: str = capsys.readouterr().out
+    assert "list cost $1.51" in output
+    assert "parked 2" in output
+    assert "daily spend cap reached" in output
